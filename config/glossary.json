@@ -1,0 +1,224 @@
+{
+  "version": "1.2.0",
+  "description": "Default technical, academic, and mathematical English-to-Burmese glossary following STYLE.md (v1.2.0: added Summary, Notation, Contents, Matrix Calculus, Scalar Expansion).",
+  "entries": [
+    {
+      "source_term": "API",
+      "target_term": "API",
+      "domain": "software",
+      "case_sensitive": true,
+      "notes": "Keep widely recognized technical acronym in English per STYLE.md Section 3."
+    },
+    {
+      "source_term": "Database",
+      "target_term": "Database",
+      "domain": "software",
+      "case_sensitive": false,
+      "notes": "Retain standard English technical term."
+    },
+    {
+      "source_term": "Algorithm",
+      "target_term": "အယ်လ်ဂိုရစ်သမ် (Algorithm)",
+      "domain": "computer_science",
+      "case_sensitive": false,
+      "notes": "Pair on first mention; may use Algorithm or အယ်လ်ဂိုရစ်သမ် consistently."
+    },
+    {
+      "source_term": "Function",
+      "target_term": "ဖန်ရှင် (function)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Mathematical or programming function."
+    },
+    {
+      "source_term": "Derivative",
+      "target_term": "ဒယ်ရီဗေးတစ် (derivative)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Calculus derivative; retain mathematical notation verbatim."
+    },
+    {
+      "source_term": "Integral",
+      "target_term": "အင်တီဂရယ် (integral)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "exclude_patterns": [
+        "\\ban\\s+integral\\s+part\\b",
+        "\\bintegral\\s+part\\s+of\\b"
+      ],
+      "notes": "Calculus integral; retain mathematical notation verbatim. Excluded for English idiom 'integral part'."
+    },
+    {
+      "source_term": "Theorem",
+      "target_term": "သီအိုရမ် (Theorem)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Preserve theorem numbering."
+    },
+    {
+      "source_term": "Lemma",
+      "target_term": "လမ်မာ (Lemma)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Preserve lemma numbering."
+    },
+    {
+      "source_term": "Proof",
+      "target_term": "သက်သေပြချက်",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Mathematical proof."
+    },
+    {
+      "source_term": "Equation",
+      "target_term": "ညီမျှခြင်း",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Preserve equation numbers such as Eq. (1.1)."
+    },
+    {
+      "source_term": "Matrix",
+      "target_term": "မက်ထရစ် (matrix)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Linear algebra matrix."
+    },
+    {
+      "source_term": "Vector",
+      "target_term": "ဗက်တာ (vector)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Mathematical/physics vector."
+    },
+    {
+      "source_term": "Probability",
+      "target_term": "ဖြစ်နိုင်ခြေ (probability)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Probability theory term."
+    },
+    {
+      "source_term": "Neural Network",
+      "target_term": "နျူရယ်ကွန်ရက် (Neural Network)",
+      "domain": "machine_learning",
+      "case_sensitive": false,
+      "notes": "Machine learning term."
+    },
+    {
+      "source_term": "Parameter",
+      "target_term": "ပါရာမီတာ (parameter)",
+      "domain": "technical",
+      "case_sensitive": false,
+      "notes": "Model or function parameter."
+    },
+    {
+      "source_term": "Figure",
+      "target_term": "ပုံ",
+      "domain": "document",
+      "case_sensitive": false,
+      "notes": "Keep figure number intact (e.g., ပုံ ၁ / Figure 1 consistently)."
+    },
+    {
+      "source_term": "Table",
+      "target_term": "ဇယား",
+      "domain": "document",
+      "case_sensitive": false,
+      "notes": "Keep table number intact."
+    },
+    {
+      "source_term": "Appendix",
+      "target_term": "နောက်ဆက်တွဲ",
+      "domain": "document",
+      "case_sensitive": false,
+      "notes": "Document appendix."
+    },
+    {
+      "source_term": "References",
+      "target_term": "ကိုးကားချက်များ",
+      "domain": "document",
+      "case_sensitive": false,
+      "notes": "Bibliographic references section."
+    },
+    {
+      "source_term": "Abstract",
+      "target_term": "အကျဉ်းချုပ်",
+      "domain": "academic",
+      "case_sensitive": false,
+      "context_scope": "heading_only",
+      "notes": "Paper abstract section heading only; do not force on adjective 'abstract' in body prose."
+    },
+    {
+      "source_term": "Gradient",
+      "target_term": "ဂရေဒီယန့် (gradient)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Standardized calculus/ML gradient pairing across chapters."
+    },
+    {
+      "source_term": "Partial Derivative",
+      "target_term": "တစ်စိတ်တစ်ပိုင်း ဒယ်ရီဗေးတစ် (partial derivative)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Standardized multivariable calculus partial derivative pairing."
+    },
+    {
+      "source_term": "Identity Matrix",
+      "target_term": "အိုင်ဒန်တတီ မက်ထရစ် (identity matrix)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Standardized linear algebra identity matrix pairing."
+    },
+    {
+      "source_term": "Transpose",
+      "target_term": "ထရန်စပို့စ် (transpose)",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Standardized matrix/vector transpose pairing."
+    },
+    {
+      "source_term": "Loss Function",
+      "target_term": "ဆုံးရှုံးမှု ဖန်ရှင် (loss function)",
+      "domain": "machine_learning",
+      "case_sensitive": false,
+      "notes": "Standardized machine learning loss function pairing."
+    },
+    {
+      "source_term": "Summary",
+      "target_term": "အကျဉ်းချုပ်",
+      "domain": "document_structure",
+      "case_sensitive": false,
+      "context_scope": "heading_only",
+      "notes": "Section/chapter Summary heading; do not force on prose usage."
+    },
+    {
+      "source_term": "Notation",
+      "target_term": "သင်္ကေတများ",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "context_scope": "heading_only",
+      "notes": "Mathematical Notation heading; do not match variant သင်္ကေတအသုံးအနှုန်းများ."
+    },
+    {
+      "source_term": "Contents",
+      "target_term": "မာတိကာ",
+      "domain": "document_structure",
+      "case_sensitive": false,
+      "context_scope": "heading_only",
+      "notes": "Table of contents heading."
+    },
+    {
+      "source_term": "Matrix Calculus",
+      "target_term": "မက်ထရစ် (matrix) ကဲကုလပ်",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Standardized Matrix Calculus title/heading pairing; canonical spelling ကဲကုလပ်."
+    },
+    {
+      "source_term": "Scalar Expansion",
+      "target_term": "စကေလာ ချဲ့ထွင်ခြင်း",
+      "domain": "mathematics",
+      "case_sensitive": false,
+      "notes": "Standardized scalar expansion term; canonical spelling ချဲ့ထွင်ခြင်း."
+    }
+  ]
+}

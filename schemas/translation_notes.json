@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xlate.local/schemas/translation_notes.json",
+  "title": "Agy Document Translator Translation Notes & Overrides Schema (MVP)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["doc_id", "updated_at", "count", "notes"],
+  "properties": {
+    "doc_id": { "type": "string", "minLength": 1 },
+    "updated_at": { "type": "string", "minLength": 1 },
+    "count": { "type": "integer", "minimum": 0 },
+    "summary": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "notes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/translationNote" }
+    }
+  },
+  "$defs": {
+    "translationNote": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "note_id",
+        "category",
+        "severity",
+        "needs_review",
+        "origin",
+        "confirmed",
+        "status",
+        "chapter_id",
+        "block_id",
+        "source_page",
+        "source_excerpt",
+        "asset_ref",
+        "literal_rendering",
+        "note_burmese"
+      ],
+      "properties": {
+        "note_id": { "type": "string", "minLength": 1 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "extraction_uncertainty",
+            "possible_source_error",
+            "terminology_ambiguity"
+          ]
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["info", "warning", "error"]
+        },
+        "needs_review": { "type": "boolean" },
+        "origin": {
+          "type": "string",
+          "enum": ["code_extraction", "model_suspected", "user_override"]
+        },
+        "confirmed": { "type": "boolean" },
+        "status": {
+          "type": "string",
+          "enum": ["open", "accepted", "dismissed", "resolved"]
+        },
+        "chapter_id": { "type": "string" },
+        "block_id": { "type": "string", "minLength": 1 },
+        "source_page": { "type": ["integer", "null"], "minimum": 1 },
+        "source_excerpt": { "type": "string", "minLength": 1 },
+        "asset_ref": { "type": ["string", "null"] },
+        "literal_rendering": { "type": "string" },
+        "note_burmese": { "type": "string", "minLength": 1 },
+        "suggested_term": { "type": ["string", "null"] },
+        "created_at": { "type": "string" },
+        "updated_at": { "type": "string" }
+      }
+    }
+  }
+}

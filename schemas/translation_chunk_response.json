@@ -1,0 +1,59 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["translations", "unresolved_terms", "warnings"],
+  "properties": {
+    "translations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["block_id", "translated_text"],
+        "properties": {
+          "block_id": { "type": "string" },
+          "translated_text": { "type": "string" },
+          "notes": { "type": "string" }
+        }
+      }
+    },
+    "unresolved_terms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source_term", "reason"],
+        "properties": {
+          "source_term": { "type": "string" },
+          "suggested_translation": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "translation_notes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["block_id", "category", "source_excerpt", "note_burmese"],
+        "properties": {
+          "block_id": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": ["possible_source_error", "terminology_ambiguity"]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["info", "warning", "error"]
+          },
+          "source_excerpt": { "type": "string" },
+          "note_burmese": { "type": "string" },
+          "suggested_term": { "type": "string" }
+        }
+      }
+    }
+  }
+}

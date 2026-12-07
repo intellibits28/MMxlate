@@ -1,0 +1,71 @@
+# MMxlate — Agent Operating Guide
+
+This file provides universal instructions for **any CLI coding or translation agent** (Claude Code, OpenAI Codex CLI, Gemini CLI, Antigravity/Agy, OpenCode, Cursor, Windsurf, Aider, etc.) working in `MMxlate`.
+
+## Project Purpose
+
+`MMxlate` is a resumable, structure-preserving English-to-Burmese (Myanmar Unicode) document translation pipeline supporting **digital PDF (single & multi-column)**, **scanned/mixed PDF (Tesseract OCR)**, **EPUB 2/3**, and **DOCX** inputs, producing publication-grade **Burmese Typst PDFs** and **reflowable EPUBs**.
+
+> **Platform note:** MMxlate is **currently optimized and battle-tested on Android / Termux**, while cross-platform path, font, and CLI adapters support Linux, macOS, and Windows. Always start by checking dependencies with `python3 scripts/doctor.py`.
+
+## Non-Negotiable Rules
+
+1. **Follow [`STYLE.md`](STYLE.md) and [`config/glossary.json`](config/glossary.json).** Never modify `STYLE.md` unless explicitly requested by the user.
+2. **Never overwrite source files or live progress databases arbitrarily.** Output to a separate file (e.g. `<stem>_mm.pdf` or `$MMXLATE_OUTPUT_DIR/<stem>_mm.pdf`). When experimenting on an existing DB, copy it first.
+3. **Myanmar Unicode only (zero Zawgyi).** Never emit Zawgyi encoding or orphan Myanmar combining marks.
+4. **Preserve protected tokens & notation.** Keep `[[IMATH_NNN]]`, `[[MATH_NNN]]`, and `[[CODE_NNN]]` tokens intact, and respect bold vectors vs. italic scalars. Never guess broken/garbled equations — record a Translation Note instead.
+5. **No fake completion.** Never claim a translation is complete until `scripts/validate_output.py` passes (`errors == 0`) AND rasterized output pages (`workspace/reports/<doc_id>_qa_pages/`) have been visually inspected.
+
+## Standard 5-Step Pipeline (Relative Paths)
+
+```bash
+# 0. Verify environment, fonts, Typst, and CLI tools
+python3 scripts/doctor.py
+
+# 1. Inspect source document (.pdf, .epub, .docx)
+python3 scripts/inspect_document.py --input "<source_file>" --json
+
+# 2. Extract DocumentIR + SQLite resumable state
+python3 scripts/extract_content.py --input "<source_file>" --json
+
+# 3. Translate (pick one backend: claude | codex | gemini | agy | openai | cli | batch-export/import)
+python3 scripts/translate_document.py --db "workspace/progress/<doc_id>.db" --adapter claude --json
+
+# 4. Rebuild PDF (Typst) or EPUB
+python3 scripts/rebuild_pdf.py --db "workspace/progress/<doc_id>.db" --output "<output_mm.pdf>" --mode full-book --json
+# or EPUB:
+python3 scripts/rebuild_epub.py --db "workspace/progress/<doc_id>.db" --output "<output_mm.epub>" --json
+
+# 5. Validate (completeness, terminology, structure, rendering + qpdf)
+python3 scripts/validate_output.py --db "workspace/progress/<doc_id>.db" --pdf "<output_mm.pdf>" --glossary config/glossary.json --json
+```
+
+## In-Agent Batch Handoff Workflow (Zero Extra API Calls)
+
+If **you** (the active CLI agent session) want to translate the chunks directly without spawning nested subprocesses:
+
+1. Export structured prompts:
+   ```bash
+   python3 scripts/translate_document.py \
+     --db "workspace/progress/<doc_id>.db" \
+     --adapter batch-export \
+     --batch-file "workspace/temp/<doc_id>_prompts.json"
+   ```
+2. Translate each chunk adhering strictly to `STYLE.md`, the glossary in the prompt, and `schemas/translation_chunk_response.json`, writing `responses.json`.
+3. Import, validate, and rebuild:
+   ```bash
+   python3 scripts/translate_document.py \
+     --db "workspace/progress/<doc_id>.db" \
+     --adapter batch-import \
+     --batch-file "workspace/temp/<doc_id>_responses.json"
+   python3 scripts/rebuild_pdf.py --db "workspace/progress/<doc_id>.db" --output "<output_mm.pdf>" --mode full-book
+   python3 scripts/validate_output.py --db "workspace/progress/<doc_id>.db" --pdf "<output_mm.pdf>" --glossary config/glossary.json
+   ```
+
+## Full Documentation
+
+- [README.md](README.md) — capabilities, architecture, and how to extend MMxlate
+- [docs/INSTALL.md](docs/INSTALL.md) — Termux/Android, Linux, macOS, and Windows setup
+- [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — workflows, tone presets, glossaries, OCR, QA & troubleshooting
+- [WORKFLOW.md](WORKFLOW.md) — detailed CLI operational reference
+- [`.agents/skills/document-translator/SKILL.md`](.agents/skills/document-translator/SKILL.md) — agent skill specification

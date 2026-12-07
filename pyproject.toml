@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mmxlate"
+version = "1.3.0"
+description = "Structure-preserving, resumable English-to-Burmese (Myanmar Unicode) document translator for PDF, EPUB, and DOCX"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+  { name = "intellibits28" },
+]
+keywords = ["burmese", "myanmar", "translation", "typst", "pdf", "epub", "docx", "ocr", "cli-agent"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Natural Language :: Burmese",
+  "Natural Language :: English",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Text Processing :: Linguistic",
+]
+dependencies = [
+  "PyMuPDF>=1.24.0",
+  "Pillow>=10.0.0",
+  "numpy>=1.24.0",
+  "ebooklib>=0.18",
+  "beautifulsoup4>=4.12.0",
+  "lxml>=5.0.0",
+  "python-docx>=1.1.0",
+  "httpx>=0.27.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/intellibits28/MMxlate"
+Repository = "https://github.com/intellibits28/MMxlate"
+Issues = "https://github.com/intellibits28/MMxlate/issues"
+
+[project.scripts]
+mmxlate = "scripts.translate_book:main"
+mmxlate-doctor = "scripts.doctor:main"
+mmxlate-inspect = "scripts.inspect_document:main"
+mmxlate-extract = "scripts.extract_content:main"
+mmxlate-translate = "scripts.translate_document:main"
+mmxlate-rebuild-pdf = "scripts.rebuild_pdf:main"
+mmxlate-rebuild-epub = "scripts.rebuild_epub:main"
+mmxlate-validate = "scripts.validate_output:main"
+
+[tool.setuptools]
+packages = ["engine", "parsers", "processors", "exporters", "qa", "scripts"]

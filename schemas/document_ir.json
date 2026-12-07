@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://xlate.local/schemas/document_ir.json",
+  "title": "Agy Document Translator Canonical IR (Phase 2 Backward-Compatible)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "doc_id",
+    "source_path",
+    "source_sha256",
+    "source_format",
+    "pdf_classification",
+    "title",
+    "translated_title",
+    "page_count",
+    "metadata",
+    "chapters",
+    "blocks"
+  ],
+  "properties": {
+    "doc_id": { "type": "string", "minLength": 1 },
+    "source_path": { "type": "string", "minLength": 1 },
+    "source_sha256": { "type": "string", "pattern": "^[a-fA-F0-9]{64}$" },
+    "source_format": { "type": "string", "enum": ["pdf", "epub", "docx", "txt", "md"] },
+    "pdf_classification": {
+      "type": ["string", "null"],
+      "enum": ["digital", "scanned", "mixed", "unknown", null]
+    },
+    "title": { "type": "string" },
+    "translated_title": { "type": ["string", "null"] },
+    "page_count": { "type": "integer", "minimum": 0 },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "chapter_id",
+          "title",
+          "translated_title",
+          "order_index",
+          "start_page",
+          "end_page",
+          "status"
+        ],
+        "properties": {
+          "chapter_id": { "type": "string", "minLength": 1 },
+          "title": { "type": "string" },
+          "translated_title": { "type": ["string", "null"] },
+          "order_index": { "type": "integer", "minimum": 0 },
+          "start_page": { "type": ["integer", "null"], "minimum": 1 },
+          "end_page": { "type": ["integer", "null"], "minimum": 1 },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "in_progress", "translated", "skipped", "failed", "needs_review"]
+          },
+          "detection_source": {
+            "type": "string",
+            "enum": [
+              "toc",
+              "epub_nav",
+              "epub_spine",
+              "docx_heading",
+              "heading_pattern",
+              "font_hierarchy",
+              "fallback_single",
+              "unknown"
+            ]
+          },
+          "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "heading_level": { "type": "integer", "minimum": 0 },
+          "start_block_id": { "type": ["string", "null"] },
+          "end_block_id": { "type": ["string", "null"] },
+          "validation_status": {
+            "type": "string",
+            "enum": ["unchecked", "passed", "warning", "failed"]
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      }
+    },
+    "blocks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "block_id",
+          "order_index",
+          "block_type",
+          "chapter_id",
+          "section_id",
+          "source_page",
+          "source_text",
+          "asset_path",
+          "translated_text",
+          "formatting",
+          "references",
+          "translation_status",
+          "validation_status",
+          "notes"
+        ],
+        "properties": {
+          "block_id": { "type": "string", "minLength": 1 },
+          "order_index": { "type": "integer", "minimum": 0 },
+          "block_type": {
+            "type": "string",
+            "enum": [
+              "heading",
+              "paragraph",
+              "list",
+              "table",
+              "figure",
+              "image",
+              "caption",
+              "equation",
+              "code",
+              "footnote",
+              "citation",
+              "header",
+              "footer"
+            ]
+          },
+          "chapter_id": { "type": "string", "minLength": 1 },
+          "section_id": { "type": ["string", "null"] },
+          "source_page": { "type": ["integer", "null"], "minimum": 1 },
+          "source_text": { "type": "string" },
+          "asset_path": { "type": ["string", "null"] },
+          "translated_text": { "type": ["string", "null"] },
+          "formatting": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "references": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "translation_status": {
+            "type": "string",
+            "enum": ["pending", "in_progress", "translated", "skipped", "failed", "needs_review"]
+          },
+          "validation_status": {
+            "type": "string",
+            "enum": ["unchecked", "passed", "warning", "failed"]
+          },
+          "notes": { "type": ["string", "null"] },
+          "style_sha256": { "type": "string" },
+          "glossary_sha256": { "type": "string" },
+          "config_hash": { "type": "string" },
+          "retry_count": { "type": "integer", "minimum": 0 },
+          "last_error": { "type": ["string", "null"] },
+          "invalidated_reason": { "type": ["string", "null"] }
+        }
+      }
+    }
+  }
+}
