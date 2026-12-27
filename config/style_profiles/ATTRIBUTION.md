@@ -1,0 +1,12 @@
+# Sagar Skills Attribution and License Boundary
+
+- **Attribution:** The Burmese linguistic craft core and genre tone overlays in `config/style_profiles/` are adapted from the book-translation skill definitions (`SKILL.md`) authored by **Saturngod** and published at [https://sagar.myanmars.app/skills](https://sagar.myanmars.app/skills).
+- **Authorization Basis:** Saturngod's `2026-12-20` public announcement and the `sagar.myanmars.app/skills` catalog explicitly permit copying and adapting the `SKILL.md` skill definition files (`"Sagar's book translation skills: copy or download each SKILL.md for Claude Code, Codex, OpenCode or any agent that reads Agent Skills."`).
+- **Strict Code Exclusion (Zero Code Copied):** Application source code in the Sagar project carries **no open-source license**. **Zero** Sagar application source code files were copied, inspected for implementation logic, or derived for MMxlate. Only `SKILL.md` prompt instructions for the Core 4 profiles selected under Owner Decision `OD-S1` (`2026-12-27`) were adapted.
+- **Core 4 Source Skill Checksums (from `saturngod Sagar master src-tauri-skills.zip`, SHA-256 `6b749232f978de23028a73ba526a3c9355beeacb51365fa5e92ad068bb889684`):**
+  - `sagar-target-my/SKILL.md` (`v3`) — SHA-256 `e8bc79929d46ae5625a3d22491fb5ded0481512633eff8dca9f231b3e85cd369` -> `burmese_craft_core.md`
+  - `sagar-academic/SKILL.md` (`v2`) — SHA-256 `f1a2d159f7de2940e23c94fcd7acc939ea4067cfc3f3150ce97445501688cc22` -> `academic_paper.md`
+  - `sagar-nonfiction/SKILL.md` (`v2`) — SHA-256 `5fb36186d98790d359455ba180fb90b67a2b4d89a1d32f9a51c8bc7ca8570be` -> `nonfiction.md`
+  - `sagar-craft-career/SKILL.md` (`v2`) — SHA-256 `a0bcab9e707d0d79e1ba4fb7bd182a2e39a489b9ad0ff10c2f7d9a566dcc0f4` -> `craft_career.md`
+- **MMxlate Invariant Reconciliation:** All 4 profiles were condensed within strict token budgets (`<= 400` core, `<= 200` tone overlay per `OD-S3`) and reconciled with `STYLE.md` precedence, `[[IMATH_NNN]]`/`[[MATH_NNN]]`/`[[CODE_NNN]]` placeholder immutability, fail-closed math + `translation_notes`, `config/glossary.json` post-translation QA (never pre-replacement), Western-digit STEM preservation (`OD-S2`), and immutable `.db` state rules.
+- **SkimLingo Cloud Archive (`OD-S4`):** The remaining 7 Sagar skills (`sagar-translated-lit`, `sagar-children-ya`, `sagar-style-mya-than-tint`, `sagar-wuxia`, `sagar-xianxia`, `sagar-xuanhuan`, `sagar-danmei`) are excluded from MMxlate and archived strictly outside this repository for future SkimLingo Cloud evaluation.

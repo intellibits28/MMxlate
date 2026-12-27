@@ -20,6 +20,11 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from engine.glossary import GlossaryEntry, GlossaryManager
+from engine.style_profiles import (
+    DEFAULT_STYLE_PROFILES_DIR,
+    StyleProfileBundle,
+    load_style_profiles,
+)
 from processors.chunking import TranslationChunk
 
 DEFAULT_STYLE_PATH = Path(__file__).resolve().parent.parent / "STYLE.md"
@@ -504,6 +509,8 @@ class ContextManager:
         tone_profile: Any = None,
         compact_prompt: bool = False,
         emit_translation_notes: bool = True,
+        style_profiles_dir: Optional[Path] = DEFAULT_STYLE_PROFILES_DIR,
+        enable_style_profiles: bool = True,
     ) -> None:
         self.style_path = Path(style_path)
         self.style_text, self.style_sha256 = load_style_guide(self.style_path)
@@ -513,6 +520,12 @@ class ContextManager:
         self.tone_profile = tone_profile
         self.compact_prompt = bool(compact_prompt)
         self.emit_translation_notes = bool(emit_translation_notes)
+        preset_id = getattr(tone_profile, "preset_id", None) if tone_profile is not None else "default"
+        self.style_profile_bundle: Optional[StyleProfileBundle] = (
+            load_style_profiles(preset_id, profiles_dir=style_profiles_dir)
+            if (enable_style_profiles and style_profiles_dir is not None)
+            else None
+        )
 
     def protect_chunk(self, chunk: TranslationChunk) -> list[ProtectedBlock]:
         """Protect inline math/code/URL spans for every block in `chunk`."""
@@ -586,6 +599,11 @@ class ContextManager:
                 "`unresolved_terms` (`[{source_term, suggested_translation, reason}]`), `warnings` (`[]`),\n"
                 + notes_rule
             )
+            if self.style_profile_bundle is not None:
+                sections.append(
+                    "## BURMESE CRAFT & TONE PROFILE\n"
+                    + self.style_profile_bundle.format_for_prompt(compact=True)
+                )
         else:
             # 1. Role & Hard Constraints
             sections.append(
@@ -631,6 +649,11 @@ class ContextManager:
                 f"Target register: {self.register}\n\n"
                 f"{self.style_text.strip()}"
             )
+            if self.style_profile_bundle is not None:
+                sections.append(
+                    "## BURMESE CRAFT & TONE PROFILE\n"
+                    + self.style_profile_bundle.format_for_prompt(compact=False)
+                )
 
         # 3. Document & Section Context
         ctx_lines = [

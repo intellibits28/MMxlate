@@ -1,0 +1,70 @@
+{
+  "schema_version": "1.0",
+  "owner_decisions_date": "2026-12-27",
+  "attribution": {
+    "source_project": "Sagar book translation skills by Saturngod",
+    "source_url": "https://sagar.myanmars.app/skills",
+    "permission": "Skill-file copy/adaptation permitted per Saturngod 2026-12-20 announcement; zero source code copied (no LICENSE on code).",
+    "attribution_file": "ATTRIBUTION.md"
+  },
+  "invariants": {
+    "style_md_immutable": true,
+    "db_state_immutable": true,
+    "placeholder_tokens_verbatim": ["[[IMATH_NNN]]", "[[MATH_NNN]]", "[[CODE_NNN]]"],
+    "fail_closed_math": true,
+    "glossary_policy": "post_translation_qa_only_no_pre_replace",
+    "numerals_policy": "western_digits_stem",
+    "myanmar_unicode_only": true
+  },
+  "token_budgets": {
+    "core_max_tokens": 400,
+    "tone_max_tokens": 200,
+    "estimator": "conservative_myanmar_aware_v1"
+  },
+  "core_profile": {
+    "id": "burmese_craft_core",
+    "file": "burmese_craft_core.md",
+    "adapted_from": "sagar-target-my/SKILL.md",
+    "source_sha256": "e8bc79929d46ae5625a3d22491fb5ded0481512633eff8dca9f231b3e85cd369"
+  },
+  "tone_profiles": {
+    "academic_paper": {
+      "file": "academic_paper.md",
+      "adapted_from": "sagar-academic/SKILL.md",
+      "source_sha256": "f1a2d159f7de2940e23c94fcd7acc939ea4067cfc3f3150ce97445501688cc22"
+    },
+    "nonfiction": {
+      "file": "nonfiction.md",
+      "adapted_from": "sagar-nonfiction/SKILL.md",
+      "source_sha256": "5fb36186d98790d359455ba180fb90b67a2b4d89a1d32f9a51c8bc7ca8570be"
+    },
+    "craft_career": {
+      "file": "craft_career.md",
+      "adapted_from": "sagar-craft-career/SKILL.md",
+      "source_sha256": "a0bcab9e707d0d79e1ba4fb7bd182a2e39a489b9ad0ff10c2f7d9a566dcc0f4"
+    }
+  },
+  "tone_mappings": {
+    "academic_paper": "academic_paper",
+    "general_article": "nonfiction",
+    "business_report": "nonfiction",
+    "default": "nonfiction",
+    "technical_manual": "craft_career",
+    "textbook_tutorial": "craft_career",
+    "legal_document": null,
+    "fiction_narrative": null
+  },
+  "archived_for_skimlingo_cloud": {
+    "stored_in_xlate": false,
+    "archive_reason": "Owner Decision OD-S4: 7 non-core literary/C-webnovel/children/relay skills skipped from MMxlate and archived outside repository",
+    "skills": [
+      "sagar-translated-lit",
+      "sagar-children-ya",
+      "sagar-style-mya-than-tint",
+      "sagar-wuxia",
+      "sagar-xianxia",
+      "sagar-xuanhuan",
+      "sagar-danmei"
+    ]
+  }
+}
