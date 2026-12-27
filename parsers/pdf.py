@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import io
+import logging
 import re
 from collections import Counter
 from contextlib import redirect_stdout
@@ -12,7 +13,9 @@ from typing import Any
 
 import pymupdf as fitz  # PyMuPDF
 
-from engine.ir import ChapterInfo, ContentBlock, DocumentIR
+from engine.ir import ChapterInfo, ContentBlock, DocumentIR, MathStatus, set_math_status
+
+logger = logging.getLogger(__name__)
 from parsers.base import (
     BaseParser,
     InspectionReport,
@@ -1282,15 +1285,24 @@ def _detect_whitespace_tables(
         header_row_strs = [re.sub(r"\s+", " ", " ".join(parts)).strip() for _, _, parts in col_anchors]
         rows_text: list[list[str]] = [header_row_strs]
         math_cell_typst: dict[str, dict[str, str]] = {}
+        math_cell_c5a_flags: dict[str, dict[str, Any]] = {}
 
         # Header optional math cells (normally none, unless pure symbol/formula)
         for ci, (ax0, ax1, _) in enumerate(col_anchors):
             if _table_cell_needs_native_math(page, [ax0, hdr_y0, ax1, hdr_y1], header_row_strs[ci], is_header=True):
+                c5a_cell: dict[str, Any] = {}
                 ct, cf = reconstruct_region_to_typst_math(
-                    page, [ax0 - 1.5, hdr_y0 - 1.5, ax1 + 1.5, hdr_y1 + 1.5], prefiltered_hbars=hbars, body_font_size=body_font_size
+                    page,
+                    [ax0 - 1.5, hdr_y0 - 1.5, ax1 + 1.5, hdr_y1 + 1.5],
+                    prefiltered_hbars=hbars,
+                    body_font_size=body_font_size,
+                    block_id=f"tbl_0_{ci}",
+                    guard_diagnostics_out=c5a_cell,
                 )
                 if ct:
                     math_cell_typst[f"0,{ci}"] = {"typst": ct, "fallback_text": cf or header_row_strs[ci]}
+                elif c5a_cell.get("intercepted"):
+                    math_cell_c5a_flags[f"0,{ci}"] = c5a_cell
 
         for r_off, rb in enumerate(merged_buckets, start=1):
             row_strs: list[str] = []
@@ -1332,6 +1344,7 @@ def _detect_whitespace_tables(
                         and float(hb["rect"].x0) <= cell_rect[2] + 2.0
                         and cell_rect[1] - 2.0 <= float(hb["rect"].y0) <= cell_rect[3] + 2.0
                     ]
+                    c5a_cell_body: dict[str, Any] = {}
                     ct, cf = reconstruct_spans_to_typst_math(
                         [
                             {"text": s["text"], "font": s["font"], "size": s["size"], "bbox": [s["x0"], s["y0"], s["x1"], s["y1"]], "origin": (s["x0"], s["oy"])}
@@ -1340,11 +1353,17 @@ def _detect_whitespace_tables(
                         hbars=cell_bars,
                         body_font_size=body_font_size,
                         is_display=False,
+                        page=page,
+                        region_bbox=cell_rect,
+                        block_id=f"tbl_{r_off}_{ci}",
+                        guard_diagnostics_out=c5a_cell_body,
                     )
                     if ct:
                         math_cell_typst[f"{r_off},{ci}"] = {"typst": ct, "fallback_text": cf or raw_cell_str}
                         if cf:
                             raw_cell_str = cf
+                    elif c5a_cell_body.get("intercepted"):
+                        math_cell_c5a_flags[f"{r_off},{ci}"] = c5a_cell_body
                 row_strs.append(raw_cell_str)
             rows_text.append(row_strs)
 
@@ -1367,6 +1386,7 @@ def _detect_whitespace_tables(
                     "has_header_row": True,
                     "math_cell_assets": {},
                     "math_cell_typst": math_cell_typst,
+                    "math_cell_c5a_flags": math_cell_c5a_flags,
                 }
             )
             consumed_spans_boxes.append(tbl_bbox)
@@ -1547,6 +1567,9 @@ def _detect_whitespace_tables(
                                     hbars=c_bars,
                                     body_font_size=body_font_size,
                                     is_display=False,
+                                    page=page,
+                                    region_bbox=c_rect,
+                                    block_id=f"tblg_{r_i}_{c_i}",
                                 )
                                 if ct:
                                     mcell_g[f"{r_i},{c_i}"] = {"typst": ct, "fallback_text": cf or c_txt}
@@ -2468,6 +2491,7 @@ class PDFParser(BaseParser):
                     continue
 
                 math_cell_typst: dict[str, dict[str, str]] = {}
+                math_cell_c5a_flags: dict[str, dict[str, Any]] = {}
                 clean_rows = [
                     [re.sub(r"\s+", " ", str(c or "")).strip() for c in r]
                     for r in raw_rows
@@ -2484,17 +2508,22 @@ class PDFParser(BaseParser):
                                 continue
                             c_txt = clean_rows[r_idx][c_idx] if r_idx < len(clean_rows) and c_idx < len(clean_rows[r_idx]) else ""
                             if _table_cell_needs_native_math(page, list(cell_rect), c_txt, is_header=(r_idx == 0)):
+                                c5a_cell_ft: dict[str, Any] = {}
                                 ct, cf = reconstruct_region_to_typst_math(
                                     page,
                                     [float(v) for v in cell_rect],
                                     prefiltered_hbars=hbars,
                                     body_font_size=body_font_size,
+                                    block_id=f"tblft_{r_idx}_{c_idx}",
+                                    guard_diagnostics_out=c5a_cell_ft,
                                 )
                                 if ct:
                                     math_cell_typst[f"{r_idx},{c_idx}"] = {
                                         "typst": ct,
                                         "fallback_text": cf or c_txt,
                                     }
+                                elif c5a_cell_ft.get("intercepted"):
+                                    math_cell_c5a_flags[f"{r_idx},{c_idx}"] = c5a_cell_ft
 
                 extracted.append(
                     {
@@ -2507,6 +2536,7 @@ class PDFParser(BaseParser):
                         "has_header_row": True,
                         "math_cell_assets": {},
                         "math_cell_typst": math_cell_typst,
+                        "math_cell_c5a_flags": math_cell_c5a_flags,
                     }
                 )
 
@@ -3175,6 +3205,8 @@ class PDFParser(BaseParser):
                             tbl_fmt["math_cell_assets"] = elem["math_cell_assets"]
                         if elem.get("math_cell_typst"):
                             tbl_fmt["math_cell_typst"] = elem["math_cell_typst"]
+                        if elem.get("math_cell_c5a_flags"):
+                            tbl_fmt["math_cell_c5a_flags"] = elem["math_cell_c5a_flags"]
                         blocks.append(
                             ContentBlock(
                                 block_id=block_id,
@@ -3254,22 +3286,34 @@ class PDFParser(BaseParser):
                         if math_analysis.equation_number:
                             base_fmt["equation_number"] = math_analysis.equation_number
 
+                        c5a_diag: dict[str, Any] = {}
                         typst_expr, fallback_txt = reconstruct_block_to_typst_math(
                             elem["raw_block"],
                             page=page,
                             prefiltered_hbars=prefiltered_hbars,
                             body_font_size=body_font_size,
+                            block_id=block_id,
+                            guard_diagnostics_out=c5a_diag,
                         )
-                        if not typst_expr:
+                        if not typst_expr and not c5a_diag.get("intercepted"):
                             typst_expr, fallback_txt = reconstruct_region_to_typst_math(
                                 page,
                                 [bbox[0] - 2.0, bbox[1] - 2.0, bbox[2] + 2.0, bbox[3] + 2.0],
                                 prefiltered_hbars=prefiltered_hbars,
                                 body_font_size=body_font_size,
+                                block_id=block_id,
+                                guard_diagnostics_out=c5a_diag,
                             )
+                        if c5a_diag.get("intercepted"):
+                            base_fmt["c5a_guard"] = c5a_diag
                         if typst_expr:
                             base_fmt["math_mode"] = "typst"
                             base_fmt["math_typst"] = typst_expr
+                            set_math_status(
+                                base_fmt,
+                                MathStatus.NATIVE_UNVERIFIED,
+                                requires_verification=True,
+                            )
                             blocks.append(
                                 ContentBlock(
                                     block_id=block_id,
@@ -3289,25 +3333,105 @@ class PDFParser(BaseParser):
                                 )
                             )
                         else:
-                            base_fmt["math_mode"] = "display"
-                            blocks.append(
-                                ContentBlock(
-                                    block_id=block_id,
-                                    order_index=order_index,
-                                    block_type="equation",
-                                    chapter_id=chapter_id,
-                                    section_id=current_section_id,
-                                    source_page=page_num,
-                                    source_text=text,
-                                    asset_path=None,
-                                    translated_text=None,
-                                    formatting=base_fmt,
-                                    references=refs,
-                                    translation_status="skipped",
-                                    validation_status="unchecked",
-                                    notes="Verbatim display equation preserved",
-                                )
+                            preserved_text = (fallback_txt or text or "").strip()
+                            eq_asset_path: str | None = None
+                            valid_bbox = (
+                                bbox is not None
+                                and len(bbox) == 4
+                                and float(bbox[2]) > float(bbox[0])
+                                and float(bbox[3]) > float(bbox[1])
                             )
+                            base_fmt["source_page"] = page_num
+                            if valid_bbox:
+                                base_fmt["source_bbox"] = [round(float(c), 2) for c in bbox]
+                            if page is not None and assets_dir is not None and valid_bbox:
+                                try:
+                                    crop_path, crop_w, crop_h = render_equation_crop(
+                                        page,
+                                        [float(c) for c in bbox],
+                                        assets_dir,
+                                        block_id,
+                                        dpi=300,
+                                    )
+                                    cp = Path(crop_path)
+                                    if cp.exists() and cp.stat().st_size > 0:
+                                        eq_asset_path = crop_path
+                                        base_fmt["image_width"] = crop_w
+                                        base_fmt["image_height"] = crop_h
+                                except Exception as exc:
+                                    logger.warning(
+                                        "Failed source-preserving crop for equation %s (p.%s): %s",
+                                        block_id,
+                                        page_num,
+                                        exc,
+                                    )
+
+                            if eq_asset_path is not None:
+                                base_fmt["math_mode"] = "image_fallback"
+                                fallback_reason = (
+                                    f"c5a_ambiguous:{c5a_diag.get('reason') or 'signed_exponent_fail_closed'}"
+                                    if c5a_diag.get("intercepted")
+                                    else "native_typst_reconstruction_empty"
+                                )
+                                set_math_status(
+                                    base_fmt,
+                                    MathStatus.RASTER_FALLBACK,
+                                    reason=fallback_reason,
+                                    requires_verification=True,
+                                )
+                                blocks.append(
+                                    ContentBlock(
+                                        block_id=block_id,
+                                        order_index=order_index,
+                                        block_type="equation",
+                                        chapter_id=chapter_id,
+                                        section_id=current_section_id,
+                                        source_page=page_num,
+                                        source_text=preserved_text or text,
+                                        asset_path=eq_asset_path,
+                                        translated_text=None,
+                                        formatting=base_fmt,
+                                        references=refs,
+                                        translation_status="skipped",
+                                        validation_status="unchecked",
+                                        notes=(
+                                            "Source-preserving C5a signed-exponent uncertainty crop (OD-4 Option B fail-closed AMBIGUOUS)"
+                                            if c5a_diag.get("intercepted")
+                                            else "Source-preserving equation raster fallback (native Typst reconstruction empty)"
+                                        ),
+                                    )
+                                )
+                            else:
+                                base_fmt["math_mode"] = "display"
+                                fail_reason = (
+                                    f"c5a_ambiguous:{c5a_diag.get('reason') or 'signed_exponent_fail_closed'}:crop_unavailable"
+                                    if c5a_diag.get("intercepted")
+                                    else "native_typst_reconstruction_empty_and_crop_unavailable"
+                                )
+                                set_math_status(
+                                    base_fmt,
+                                    MathStatus.RECONSTRUCTION_FAILED,
+                                    reason=fail_reason,
+                                    requires_verification=True,
+                                )
+                                blocks.append(
+                                    ContentBlock(
+                                        block_id=block_id,
+                                        order_index=order_index,
+                                        block_type="equation",
+                                        chapter_id=chapter_id,
+                                        section_id=current_section_id,
+                                        source_page=page_num,
+                                        source_text=preserved_text or text,
+                                        asset_path=None,
+                                        translated_text=None,
+                                        formatting=base_fmt,
+                                        references=refs,
+                                        translation_status="skipped",
+                                        validation_status="unchecked",
+                                        notes="Math reconstruction failed and source crop unavailable; raw source preserved for verification",
+                                    )
+                                )
                         continue
 
                     if math_analysis.has_inline_math:

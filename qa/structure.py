@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from engine.ir import DocumentIR
+from engine.ir import MATH_STATUSES, DocumentIR, MathStatus, get_math_status
 
 _MYANMAR_DIGIT_TRANS = str.maketrans("၀၁၂၃၄၅၆၇၈၉", "0123456789")
 
@@ -123,7 +123,7 @@ def _split_top_level_typst(text: str, sep: str) -> list[str]:
             buf = []
         else:
             buf.append(ch)
-    if buf:
+    if buf or parts:
         parts.append("".join(buf).strip())
     return parts
 
@@ -170,6 +170,180 @@ def _check_typst_matrix_structure(math_typst: str) -> list[str]:
         if len(set(row_cols)) > 1:
             errs.append(f"Corrupted matrix/Jacobian row alignment in Typst mat(...): column counts {row_cols}")
     return errs
+
+
+def _check_typst_math_fidelity(math_typst: str) -> list[tuple[str, str]]:
+    """Run structural Typst math checks (paired delimiters, fractions, scripts, matrix rows).
+
+    Note: Structural checks do NOT perform semantic equivalence verification against source PDFs.
+    """
+    issues_found: list[tuple[str, str]] = []
+    if not math_typst or not math_typst.strip():
+        return issues_found
+
+    expr = math_typst
+    n = len(expr)
+
+    def _next_non_ws(start_idx: int) -> int:
+        j = start_idx
+        while j < n and expr[j].isspace():
+            j += 1
+        return j
+
+    def _prev_non_ws(start_idx: int) -> int:
+        j = start_idx
+        while j >= 0 and expr[j].isspace():
+            j -= 1
+        return j
+
+    # Track unquoted, unescaped character spans
+    stack: list[tuple[str, int]] = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    unquoted_indices: set[int] = set()
+    in_str = False
+    escaped = False
+    delim_error_emitted = False
+
+    for idx, ch in enumerate(expr):
+        if escaped:
+            escaped = False
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = True
+            continue
+
+        unquoted_indices.add(idx)
+        if ch in ("(", "[", "{"):
+            stack.append((ch, idx))
+        elif ch in (")", "]", "}"):
+            expected_open = pairs[ch]
+            if not stack:
+                if not delim_error_emitted:
+                    issues_found.append(
+                        ("unbalanced_math_delimiters", f"Unmatched closing delimiter {ch!r} in Typst math")
+                    )
+                    delim_error_emitted = True
+                continue
+            top_ch, top_pos = stack[-1]
+            if top_ch == expected_open:
+                stack.pop()
+            elif (top_ch == "[" and ch == ")") or (top_ch == "(" and ch == "]"):
+                # Allow half-open mathematical intervals `[a, b)` or `(a, b]`
+                inner = expr[top_pos + 1 : idx]
+                if "," in inner:
+                    stack.pop()
+                elif not delim_error_emitted:
+                    issues_found.append(
+                        (
+                            "unbalanced_math_delimiters",
+                            f"Mismatched delimiter {top_ch!r} closed by {ch!r} in Typst math",
+                        )
+                    )
+                    delim_error_emitted = True
+                    stack.pop()
+            elif not delim_error_emitted:
+                issues_found.append(
+                    (
+                        "unbalanced_math_delimiters",
+                        f"Mismatched delimiter {top_ch!r} closed by {ch!r} in Typst math",
+                    )
+                )
+                delim_error_emitted = True
+                stack.pop()
+
+    if not delim_error_emitted and (in_str or stack):
+        if in_str:
+            issues_found.append(("unbalanced_math_delimiters", "Unterminated string literal in Typst math"))
+        else:
+            unclosed = "".join(c for c, _ in stack)
+            issues_found.append(
+                ("unbalanced_math_delimiters", f"Unclosed math delimiter(s) {unclosed!r} in Typst math")
+            )
+
+    # Check frac(num, den) non-empty numerator & denominator
+    for m in re.finditer(r"(?<![A-Za-z0-9_])frac\s*\(", expr):
+        if m.start() not in unquoted_indices:
+            continue
+        open_idx = m.end() - 1
+        depth = 1
+        idx = open_idx + 1
+        frac_in_str = False
+        frac_esc = False
+        while idx < n and depth > 0:
+            c = expr[idx]
+            if frac_esc:
+                frac_esc = False
+            elif frac_in_str:
+                if c == "\\":
+                    frac_esc = True
+                elif c == '"':
+                    frac_in_str = False
+            elif c == "\\":
+                frac_esc = True
+            elif c == '"':
+                frac_in_str = True
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            idx += 1
+        if depth == 0:
+            inner = expr[open_idx + 1 : idx - 1]
+            args = _split_top_level_typst(inner, ",")
+            if len(args) < 2:
+                issues_found.append(("empty_math_fraction", "Typst frac(...) missing numerator or denominator"))
+            else:
+                num_clean = args[0].strip()
+                den_clean = args[1].strip()
+                if num_clean in ("", "()") or den_clean in ("", "()"):
+                    issues_found.append(
+                        ("empty_math_fraction", f"Typst frac({args[0]!r}, {args[1]!r}) has empty numerator or denominator")
+                    )
+
+    # Check infix '/' fractions & '^' / '_' scripts on unquoted/unescaped characters
+    frac_slash_reported = False
+    script_reported = False
+    for idx in sorted(unquoted_indices):
+        ch = expr[idx]
+        if ch == "/" and not frac_slash_reported:
+            prev_i = _prev_non_ws(idx - 1)
+            next_i = _next_non_ws(idx + 1)
+            bad_prev = prev_i < 0 or expr[prev_i] in ("(", "[", "{", ",", ";", "=", "+", "-", "/")
+            bad_next = next_i >= n or expr[next_i] in (")", "]", "}", ",", ";", "=", "/")
+            if bad_prev or bad_next:
+                issues_found.append(("empty_math_fraction", "Infix math fraction '/' missing numerator or denominator"))
+                frac_slash_reported = True
+        elif ch in ("^", "_") and not script_reported:
+            prev_i = _prev_non_ws(idx - 1)
+            next_i = _next_non_ws(idx + 1)
+            bad_prev = prev_i < 0 or expr[prev_i] in ("(", "[", "{", ",", ";", "=", "+", "-", "/")
+            bad_next = next_i >= n or expr[next_i] in (")", "]", "}", ",", ";", "^", "_", "=")
+            empty_group = (
+                next_i + 1 < n
+                and (
+                    (expr[next_i] == "(" and expr[_next_non_ws(next_i + 1)] == ")")
+                    or (expr[next_i] == '"' and expr[next_i + 1] == '"')
+                )
+            )
+            if bad_prev or bad_next or empty_group:
+                issues_found.append(
+                    ("incomplete_math_script", f"Incomplete superscript/subscript operator {ch!r} in Typst math")
+                )
+                script_reported = True
+
+    for merr in _check_typst_matrix_structure(expr):
+        issues_found.append(("corrupted_matrix_structure", merr))
+
+    return issues_found
 
 
 def _check_math_sanity(
@@ -331,14 +505,14 @@ def _check_math_sanity(
                     "message": f"Piecewise cases(...) lacks spacing after '&' in block {block_id}",
                 }
             )
-        for merr in _check_typst_matrix_structure(mt):
+        for code, msg in _check_typst_math_fidelity(mt):
             found.append(
                 {
                     "block_id": block_id,
                     "source_page": source_page,
-                    "code": "corrupted_matrix_structure",
-                    "severity": "warning",
-                    "message": f"{merr} in block {block_id}",
+                    "code": code,
+                    "severity": "error",
+                    "message": f"{msg} in block {block_id}",
                 }
             )
 
@@ -781,6 +955,12 @@ def check_structure(
     figure_ref_issues: list[dict[str, Any]] = []
     heading_hierarchy_issues: list[dict[str, Any]] = []
     issues: list[dict[str, Any]] = []
+    math_status_counts: dict[str, int] = {
+        **{status_name: 0 for status_name in sorted(MATH_STATUSES)},
+        "unspecified": 0,
+    }
+    requires_verification_count = 0
+    fallback_events: list[dict[str, Any]] = []
 
     def _add_issue(severity: str, code: str, block_id: str | None, message: str) -> None:
         issues.append(
@@ -819,9 +999,43 @@ def check_structure(
         tr_text = blk.translated_text or ""
         is_translated = (blk.translation_status or "").lower() == "translated" and bool(tr_text.strip())
 
-        # 2. Equation block integrity
+        # 2. Equation block & math status accounting
+        for im in fmt.get("inline_math") or []:
+            if isinstance(im, dict):
+                im_status = get_math_status(im)
+                math_status_counts[im_status or "unspecified"] += 1
+                if im.get("math_requires_verification") is True:
+                    requires_verification_count += 1
+                if im_status in (MathStatus.RASTER_FALLBACK.value, MathStatus.RECONSTRUCTION_FAILED.value):
+                    fallback_events.append(
+                        {
+                            "block_id": blk.block_id,
+                            "source_page": blk.source_page,
+                            "token": im.get("token"),
+                            "scope": "inline",
+                            "math_status": im_status,
+                            "math_fallback_reason": im.get("math_fallback_reason"),
+                            "math_requires_verification": bool(im.get("math_requires_verification", True)),
+                        }
+                    )
+
         if btype == "equation":
             equations_checked += 1
+            blk_math_status = get_math_status(fmt)
+            math_status_counts[blk_math_status or "unspecified"] += 1
+            if fmt.get("math_requires_verification") is True:
+                requires_verification_count += 1
+            if blk_math_status in (MathStatus.RASTER_FALLBACK.value, MathStatus.RECONSTRUCTION_FAILED.value):
+                fallback_events.append(
+                    {
+                        "block_id": blk.block_id,
+                        "source_page": blk.source_page,
+                        "scope": "display",
+                        "math_status": blk_math_status,
+                        "math_fallback_reason": fmt.get("math_fallback_reason"),
+                        "math_requires_verification": bool(fmt.get("math_requires_verification", True)),
+                    }
+                )
             math_mode = str(fmt.get("math_mode") or "display").lower()
             if math_mode == "image_fallback":
                 ap = Path(blk.asset_path) if blk.asset_path else None
@@ -1139,6 +1353,17 @@ def check_structure(
     has_error = any(i["severity"] == "error" for i in issues)
     has_warning = any(i["severity"] == "warning" for i in issues)
     status = "failed" if has_error else ("warning" if has_warning else "passed")
+    structural_math_codes = frozenset(
+        {
+            "unbalanced_math_delimiters",
+            "empty_math_fraction",
+            "incomplete_math_script",
+            "corrupted_matrix_structure",
+        }
+    )
+    structural_math_issue_count = sum(
+        1 for ei in equation_issues if ei.get("code") in structural_math_codes
+    )
 
     return {
         "status": status,
@@ -1156,5 +1381,17 @@ def check_structure(
         "figure_ref_issues": figure_ref_issues,
         "heading_hierarchy_issues": heading_hierarchy_issues,
         "toc_outline_check": toc_outline_check,
+        "math_fidelity_summary": {
+            "structural_checks_passed": structural_math_issue_count == 0,
+            "structural_issue_count": structural_math_issue_count,
+            "semantic_verification_performed": False,
+            "verification_note": (
+                "Structural math QA checks Typst delimiters, fractions, scripts, and matrix dimensions only; "
+                "semantic equivalence to source PDF equations requires explicit verification."
+            ),
+            "math_status_counts": math_status_counts,
+            "requires_verification_count": requires_verification_count,
+            "fallback_events": fallback_events,
+        },
         "issues": issues,
     }

@@ -3,9 +3,13 @@ __pycache__/
 .pytest_cache/
 workspace/temp/
 workspace/backups/
+backups/
 workspace/progress/*.db
 workspace/progress/*.db-wal
 workspace/progress/*.db-shm
+*.db-wal
+*.db-shm
+*.tar.gz
 workspace/reports/*_qa_pages/
 workspace/reports/phase2_m1_regression/
 workspace/reports/*_unresolved_terms.json

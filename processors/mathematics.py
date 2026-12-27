@@ -10,6 +10,36 @@ from typing import Any
 
 import pymupdf as fitz  # PyMuPDF
 
+from engine.ir import MathStatus, set_math_status
+from processors.publisher_italic_guard import (
+    C1SeededTerm,
+    SCRIPT_SIZE_RATIO_MAX,
+    analyze_line_publisher_italic_c1,
+    has_font_name_italic_evidence,
+)
+from processors.signed_exponent_guard import (
+    C5A_SIGN_CHARS,
+    ProductionC5aGuardResult,
+    evaluate_production_1d_nodes_c5a,
+    evaluate_production_spans_c5a,
+)
+
+
+class _C5aGuardIntercepted(Exception):
+    """Internal control-flow signal raised when any 1D math leaf fails closed under C5a."""
+
+    def __init__(self, result: ProductionC5aGuardResult) -> None:
+        super().__init__(result.reason or "c5a_intercepted")
+        self.result = result
+
+
+def _with_c5a_ctx_kind(c5a_ctx: dict[str, Any] | None, kind: str) -> dict[str, Any] | None:
+    if c5a_ctx is None:
+        return None
+    nxt = dict(c5a_ctx)
+    nxt["structural_context_kind"] = kind
+    return nxt
+
 logger = logging.getLogger(__name__)
 
 
@@ -860,13 +890,39 @@ def merge_overlapping_prose_items(
     return merged_out
 
 
+_MYANMAR_CHAR_RE = re.compile(r"[\u1000-\u109F]")
+_SHORT_PROSE_CONNECTOR_RE = re.compile(
+    r"^\s*(?:where|and|or|thus|hence|then|with|for|giving|yielding|so\s+that|which\s+gives|"
+    r"we\s+have|we\s+get|here|note\s+that|such\s+that)[:.,;]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_prose_barrier_text(text: str) -> bool:
+    """Return True if text represents a genuine prose barrier (English, Burmese, or connector)."""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if _count_prose_words(s) >= 3:
+        return True
+    if len(_MYANMAR_CHAR_RE.findall(s)) >= 4:
+        return True
+    if _SHORT_PROSE_CONNECTOR_RE.match(s) and not re.search(r"[=∂∑∏∫∇⊗⊘⊕+\-−]", s):
+        return True
+    return False
+
+
 def _is_tiny_math_fragment(item: dict[str, Any], body_font_size: float) -> bool:
     """Detect small subscript/superscript/limit/numerator fragments split off by PyMuPDF."""
     text = str(item.get("text", "")).strip()
     if not text or len(text) > 24:
         return False
-    # Reject genuine prose sentences or section headings
+    # Reject genuine prose sentences, Burmese text, short English connectors, or section headings
     if _count_prose_words(text) >= 2:
+        return False
+    if len(_MYANMAR_CHAR_RE.findall(text)) >= 3:
+        return False
+    if _SHORT_PROSE_CONNECTOR_RE.match(text):
         return False
     if text.endswith(".") and len(text) > 6:
         return False
@@ -935,14 +991,14 @@ def merge_fragmented_equation_items(
         and _is_tiny_math_fragment(item, body_font_size)
     ]
 
-    # Track genuine prose paragraphs so equation clustering NEVER bridges across or swallows prose
+    # Track genuine prose paragraphs (English, Burmese, or connectors) so equation clustering NEVER bridges prose
     prose_indices = {
         idx
         for idx, item in enumerate(raw_text_items)
         if idx not in eq_indices
         and idx not in frag_indices
         and not item.get("is_margin")
-        and _count_prose_words(item.get("text", "")) >= 3
+        and _is_prose_barrier_text(item.get("text", ""))
     }
     prose_bboxes = [raw_text_items[idx]["bbox"] for idx in prose_indices]
 
@@ -964,6 +1020,18 @@ def merge_fragmented_equation_items(
     def _union_box(a: list[float], b: list[float]) -> list[float]:
         return [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
 
+    def _crosses_column_gutter(a: list[float], b: list[float]) -> bool:
+        if not is_two_col or gutter_x is None:
+            return False
+        h_gap = max(float(b[0]) - float(a[2]), float(a[0]) - float(b[2]))
+        if h_gap < 10.0:
+            return False
+        a_left = float(a[2]) <= float(gutter_x) + 2.0
+        a_right = float(a[0]) >= float(gutter_x) - 2.0
+        b_left = float(b[2]) <= float(gutter_x) + 2.0
+        b_right = float(b[0]) >= float(gutter_x) - 2.0
+        return (a_left and b_right) or (b_left and a_right)
+
     def _has_prose_between(a: list[float], b: list[float]) -> bool:
         # Check if any same-column prose paragraph lies vertically between boxes a and b
         if a[3] <= b[1]:
@@ -974,15 +1042,172 @@ def merge_fragmented_equation_items(
             return False
         u_x0 = min(float(a[0]), float(b[0]))
         u_x1 = max(float(a[2]), float(b[2]))
+        both_left = bool(is_two_col and gutter_x is not None and u_x1 <= float(gutter_x) + 4.0)
+        both_right = bool(is_two_col and gutter_x is not None and u_x0 >= float(gutter_x) - 4.0)
         for pb in prose_bboxes:
             p_cy = (float(pb[1]) + float(pb[3])) / 2.0
             if not (gap_y0 <= p_cy <= gap_y1):
                 continue
-            # Ignore prose in the opposite column of a two-column layout
+            if not is_two_col or gutter_x is None:
+                return True
+            if both_left and float(pb[0]) < float(gutter_x):
+                return True
+            if both_right and float(pb[2]) > float(gutter_x):
+                return True
             x_ov = min(u_x1, float(pb[2])) - max(u_x0, float(pb[0]))
-            if (not is_two_col) or (x_ov >= 8.0):
+            if x_ov >= 8.0:
                 return True
         return False
+
+    _STRICT_EQ_NUM_RE = re.compile(
+        r"(?:^|\s)(?:\(\s*(?:[A-Z]\.\d+|\d+(?:\.\d+)*)[a-z]?\s*\)|\[\s*\d+(?:\.\d+)*\s*\])\s*$"
+    )
+    _LEAD_CONT_RE = re.compile(r"^(?:[=×·≤≥≠≈⇒→,]|(?:[+\-−]\s+))")
+    _TRAIL_CONT_CHARS = ("+", "-", "−", "×", "·", "=", "≤", "≥", "≈", "→", "⇒", ",", "(", "[", "{")
+    _REL_OP_RE = re.compile(r"[=≤≥≠≈≡⇒⇔]")
+
+    def _strip_eq_num(text: str) -> str:
+        return _STRICT_EQ_NUM_RE.sub("", text or "").strip()
+
+    def _cluster_eq_numbers(cl: dict[str, Any]) -> set[str]:
+        nums: set[str] = set()
+        for m_idx in cl["members"]:
+            it = raw_text_items[m_idx]
+            txt = str(it.get("text") or "").strip()
+            m_eq = _STRICT_EQ_NUM_RE.search(txt)
+            if m_eq:
+                nums.add(re.sub(r"\s+", "", m_eq.group(0)))
+        return nums
+
+    def _item_primary_font_size(it: dict[str, Any]) -> float:
+        rb = it.get("raw_block") or {}
+        weighted_sizes: list[tuple[float, int]] = []
+        for ln in rb.get("lines") or []:
+            for sp in ln.get("spans") or []:
+                st = re.sub(r"\s+", "", str(sp.get("text") or ""))
+                if st:
+                    sz = float(sp.get("size", 0.0) or 0.0)
+                    if sz > 0.0:
+                        weighted_sizes.append((sz, len(st)))
+        if weighted_sizes:
+            weighted_sizes.sort(key=lambda pair: pair[0])
+            total_chars = sum(w for _, w in weighted_sizes)
+            # Upper-quartile char-weighted size ignores tiny subscripts AND single oversized matrix zeros
+            target = total_chars * 0.75
+            seen = 0
+            for sz, w in weighted_sizes:
+                seen += w
+                if seen >= target:
+                    return sz
+        return float(it.get("avg_font_size", body_font_size) or body_font_size)
+
+    def _cluster_dominant_font_size(cl: dict[str, Any]) -> float:
+        sizes = [_item_primary_font_size(raw_text_items[m]) for m in cl["members"] if m in eq_indices]
+        if not sizes:
+            sizes = [_item_primary_font_size(raw_text_items[m]) for m in cl["members"]]
+        sizes.sort()
+        return sizes[len(sizes) // 2] if sizes else float(body_font_size)
+
+    def _cluster_ordered_text(cl: dict[str, Any]) -> str:
+        items = [raw_text_items[m] for m in sorted(set(cl["members"]))]
+        items.sort(key=lambda it: (round(((it["bbox"][1] + it["bbox"][3]) / 2.0) / 8.0), it["bbox"][0]))
+        return " ".join(str(it.get("text") or "").strip() for it in items if str(it.get("text") or "").strip()).strip()
+
+    def _is_complete_equation_text(text: str) -> bool:
+        core = _strip_eq_num(text)
+        if not core:
+            return False
+        if _LEAD_CONT_RE.match(core) or core.endswith(_TRAIL_CONT_CHARS):
+            return False
+        m_rel = _REL_OP_RE.search(core)
+        if not m_rel:
+            return False
+        lhs = core[: m_rel.start()].strip()
+        rhs = core[m_rel.end() :].strip()
+        return bool(lhs and rhs)
+
+    def _has_operator_continuity(upper_txt: str, lower_txt: str) -> bool:
+        u_core = _strip_eq_num(upper_txt)
+        l_core = _strip_eq_num(lower_txt)
+        if not u_core or not l_core:
+            return False
+        if u_core.endswith(_TRAIL_CONT_CHARS):
+            return True
+        if _LEAD_CONT_RE.match(l_core):
+            return True
+        return False
+
+    def _can_merge_equation_clusters(cl_a: dict[str, Any], cl_b: dict[str, Any]) -> bool:
+        box_a = cl_a["bbox"]
+        box_b = cl_b["bbox"]
+        if _crosses_column_gutter(box_a, box_b) or _has_prose_between(box_a, box_b):
+            return False
+
+        # Distinct explicit equation numbers always belong to separate equation blocks
+        nums_a = _cluster_eq_numbers(cl_a)
+        nums_b = _cluster_eq_numbers(cl_b)
+        if nums_a and nums_b and nums_a != nums_b:
+            return False
+
+        # Incompatible substantial font sizes indicate separate display/inline equations
+        fs_a = _cluster_dominant_font_size(cl_a)
+        fs_b = _cluster_dominant_font_size(cl_b)
+        if fs_a > body_font_size * 0.85 and fs_b > body_font_size * 0.85:
+            if max(fs_a, fs_b) / max(1.0, min(fs_a, fs_b)) >= 1.35:
+                return False
+
+        # Horizontal alignment on the same baseline
+        y_ov = min(box_a[3], box_b[3]) - max(box_a[1], box_b[1])
+        min_h = max(1.0, min(box_a[3] - box_a[1], box_b[3] - box_b[1]))
+        if y_ov >= 0.5 * min_h:
+            if box_a[0] <= box_b[0]:
+                left_cl, right_cl = cl_a, cl_b
+            else:
+                left_cl, right_cl = cl_b, cl_a
+            h_gap = float(right_cl["bbox"][0]) - float(left_cl["bbox"][2])
+            if h_gap > 42.0:
+                return False
+            if h_gap >= max(14.0, body_font_size * 1.4):
+                left_txt = _cluster_ordered_text(left_cl)
+                right_txt = _cluster_ordered_text(right_cl)
+                if (
+                    _is_complete_equation_text(left_txt)
+                    and _is_complete_equation_text(right_txt)
+                    and not _has_operator_continuity(left_txt, right_txt)
+                ):
+                    return False
+            return True
+
+        # Vertically stacked clusters: check x proximity, operator continuity, and semantic boundaries
+        if (box_a[1] + box_a[3]) / 2.0 <= (box_b[1] + box_b[3]) / 2.0:
+            upper_cl, lower_cl = cl_a, cl_b
+        else:
+            upper_cl, lower_cl = cl_b, cl_a
+        ub, lb = upper_cl["bbox"], lower_cl["bbox"]
+        x_gap = max(0.0, max(float(lb[0]) - float(ub[2]), float(ub[0]) - float(lb[2])))
+        if x_gap > 42.0:
+            return False
+
+        upper_txt = _cluster_ordered_text(upper_cl)
+        lower_txt = _cluster_ordered_text(lower_cl)
+        op_cont = _has_operator_continuity(upper_txt, lower_txt)
+        v_gap = float(lb[1]) - float(ub[3])
+        y_pad_eff = max(16.0, body_font_size * 1.85) if op_cont else 16.0
+        if v_gap > y_pad_eff:
+            return False
+
+        # If upper cluster already ended with an equation number and lower is a complete equation, keep separate
+        upper_nums = _cluster_eq_numbers(upper_cl)
+        if upper_nums and v_gap > -2.0 and not op_cont and _is_complete_equation_text(lower_txt):
+            return False
+
+        # Two unnumbered complete equations without operator continuity merge only when tightly stacked (e.g. shared alignment block)
+        if not op_cont and _is_complete_equation_text(upper_txt) and _is_complete_equation_text(lower_txt):
+            tight_limit = max(10.0, body_font_size * 0.95)
+            if v_gap > tight_limit:
+                return False
+
+        return True
 
     # Merge nearby equation clusters (horizontal same-line fragments or stacked 2D parts)
     changed = True
@@ -992,10 +1217,7 @@ def merge_fragmented_equation_items(
         while i < len(clusters):
             j = i + 1
             while j < len(clusters):
-                if (
-                    _boxes_close(clusters[i]["bbox"], clusters[j]["bbox"], x_pad=42.0, y_pad=16.0)
-                    and not _has_prose_between(clusters[i]["bbox"], clusters[j]["bbox"])
-                ):
+                if _can_merge_equation_clusters(clusters[i], clusters[j]):
                     clusters[i]["members"].extend(clusters[j]["members"])
                     clusters[i]["bbox"] = _union_box(clusters[i]["bbox"], clusters[j]["bbox"])
                     clusters.pop(j)
@@ -1014,7 +1236,11 @@ def merge_fragmented_equation_items(
                 continue
             fb = raw_text_items[f_idx]["bbox"]
             for cl in clusters:
-                if _boxes_close(cl["bbox"], fb, x_pad=34.0, y_pad=22.0) and not _has_prose_between(cl["bbox"], fb):
+                if (
+                    _boxes_close(cl["bbox"], fb, x_pad=34.0, y_pad=22.0)
+                    and not _crosses_column_gutter(cl["bbox"], fb)
+                    and not _has_prose_between(cl["bbox"], fb)
+                ):
                     cl["members"].append(f_idx)
                     cl["bbox"] = _union_box(cl["bbox"], fb)
                     absorbed_frags.add(f_idx)
@@ -1029,10 +1255,7 @@ def merge_fragmented_equation_items(
         while i < len(clusters):
             j = i + 1
             while j < len(clusters):
-                if (
-                    _boxes_close(clusters[i]["bbox"], clusters[j]["bbox"], x_pad=42.0, y_pad=16.0)
-                    and not _has_prose_between(clusters[i]["bbox"], clusters[j]["bbox"])
-                ):
+                if _can_merge_equation_clusters(clusters[i], clusters[j]):
                     clusters[i]["members"].extend(clusters[j]["members"])
                     clusters[i]["bbox"] = _union_box(clusters[i]["bbox"], clusters[j]["bbox"])
                     clusters.pop(j)
@@ -1054,11 +1277,11 @@ def merge_fragmented_equation_items(
                 rh = rb[3] - rb[1]
                 if rw > page_width * 0.85 or rh > 80.0:
                     continue
-                if _boxes_close(cb, rb, x_pad=6.0, y_pad=6.0):
+                if _boxes_close(cb, rb, x_pad=6.0, y_pad=6.0) and not _crosses_column_gutter(cb, rb):
                     cb = _union_box(cb, rb)
             cl["bbox"] = cb
 
-    # Absorb any non-margin non-prose text block already substantially covered (>65%) by a merged equation cluster
+    # Absorb any unassigned non-margin non-prose text block substantially covered (>65%) by a merged equation cluster
     def _overlap_ratio(inner: list[float], outer: list[float]) -> float:
         x0 = max(inner[0], outer[0])
         y0 = max(inner[1], outer[1])
@@ -1070,15 +1293,17 @@ def merge_fragmented_equation_items(
         area = max(1e-6, (inner[2] - inner[0]) * (inner[3] - inner[1]))
         return inter / area
 
+    assigned_members: set[int] = {m for cl in clusters for m in cl["members"]}
     for cl in clusters:
         if len(cl["members"]) < 2:
             continue
         cb = cl["bbox"]
         for idx, item in enumerate(raw_text_items):
-            if idx in cl["members"] or idx in prose_indices or item.get("is_margin"):
+            if idx in assigned_members or idx in prose_indices or item.get("is_margin"):
                 continue
-            if _overlap_ratio(item["bbox"], cb) >= 0.65:
+            if not _crosses_column_gutter(item["bbox"], cb) and _overlap_ratio(item["bbox"], cb) >= 0.65:
                 cl["members"].append(idx)
+                assigned_members.add(idx)
 
     consumed: set[int] = set()
     merged_items: list[dict[str, Any]] = []
@@ -1090,9 +1315,9 @@ def merge_fragmented_equation_items(
             merged_items.append(raw_text_items[members[0]])
             continue
 
-        # Sort fragments left-to-right, top-to-bottom for deterministic source_text summary
+        # Sort fragments top-to-bottom (by vertical midpoint band), left-to-right for deterministic reading order
         member_items = [raw_text_items[m] for m in members]
-        member_items.sort(key=lambda it: (round(it["bbox"][1] / 6.0), it["bbox"][0]))
+        member_items.sort(key=lambda it: (round(((it["bbox"][1] + it["bbox"][3]) / 2.0) / 8.0), it["bbox"][0]))
         combined_text = " ".join(it["text"] for it in member_items if it.get("text")).strip()
         eq_num = None
         all_reasons: list[str] = ["merged_equation_fragments"]
@@ -1165,7 +1390,12 @@ def compute_safe_equation_clip_rect(
         (clip_rect, tight_top, tight_bottom) where tight_* flags indicate a
         neighboring non-equation line sits within 3.5pt of that vertical edge.
     """
-    page_rect = page.rect
+    rot = int(getattr(page, "rotation", 0) or 0) % 360
+    if rot != 0:
+        cropbox = page.cropbox
+        page_rect = fitz.Rect(0.0, 0.0, float(cropbox.width), float(cropbox.height))
+    else:
+        page_rect = page.rect
     bx0, by0, bx1, by1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
 
     desired_x0 = max(float(page_rect.x0), bx0 - pad_x_pt)
@@ -1274,6 +1504,10 @@ def compute_safe_equation_clip_rect(
         min(float(page_rect.x1), desired_x1),
         min(float(page_rect.y1), desired_y1),
     )
+    if rot != 0:
+        rot_clip = clip * page.rotation_matrix
+        clipped = rot_clip & page.rect
+        clip = clipped if not clipped.is_empty else rot_clip
     return clip, tight_top, tight_bottom
 
 
@@ -1407,10 +1641,11 @@ def render_equation_crop(
         pad_y_pt=pad_y_pt,
     )
     pix = page.get_pixmap(clip=clip, dpi=dpi, alpha=False)
+    rot = int(getattr(page, "rotation", 0) or 0) % 360
     pix = _trim_edge_bleed_pixmap(
         pix,
-        trim_top=tight_top,
-        trim_bottom=tight_bottom,
+        trim_top=(tight_top and rot == 0),
+        trim_bottom=(tight_bottom and rot == 0),
         max_bleed_px=max(14, int(round(dpi * 0.065))),
         white_pad_px=max(4, int(round(dpi * 0.02))),
     )
@@ -1880,7 +2115,12 @@ def _render_inline_math_crop(
     display_list: fitz.DisplayList | None = None,
 ) -> tuple[str, int, int, float] | None:
     """Render a tight 300-DPI inline math crop and return `(path, px_w, px_h, baseline_ratio)` or `None`."""
-    page_rect = page.rect
+    rot = int(getattr(page, "rotation", 0) or 0) % 360
+    if rot != 0:
+        cropbox = page.cropbox
+        page_rect = fitz.Rect(0.0, 0.0, float(cropbox.width), float(cropbox.height))
+    else:
+        page_rect = page.rect
     bx0, by0, bx1, by1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
     clip = fitz.Rect(
         max(float(page_rect.x0), bx0 - 1.5),
@@ -1905,6 +2145,42 @@ def _render_inline_math_crop(
     clip_h = max(1.0, float(clip.y1) - float(clip.y0))
     baseline_ratio = max(0.08, min(0.48, (float(clip.y1) - base_y) / clip_h))
     return str(out_path), pix.width, pix.height, round(baseline_ratio, 3)
+
+
+def _extract_nearby_page_spans(
+    page: fitz.Page | None,
+    display_list: fitz.DisplayList | None,
+    clip_rect: fitz.Rect,
+) -> list[dict[str, Any]]:
+    """Extract non-empty PyMuPDF span dicts within `clip_rect` clamped to `page.rect`."""
+    if page is None:
+        return []
+    try:
+        clip = fitz.Rect(clip_rect) & page.rect
+    except Exception:
+        return []
+    if clip.is_empty or clip.width <= 0.0 or clip.height <= 0.0:
+        return []
+    dict_data: dict[str, Any] | None = None
+    if display_list is not None:
+        try:
+            dict_data = display_list.get_textpage(clip=clip).extractDICT()
+        except Exception:
+            dict_data = None
+    if dict_data is None:
+        try:
+            dict_data = page.get_text("dict", clip=clip)
+        except Exception:
+            return []
+    spans_out: list[dict[str, Any]] = []
+    for blk in dict_data.get("blocks", []):
+        if blk.get("type", 0) != 0:
+            continue
+        for ln in blk.get("lines", []):
+            for sp in ln.get("spans", []):
+                if str(sp.get("text", "")):
+                    spans_out.append(sp)
+    return spans_out
 
 
 def extract_inline_math_for_block(
@@ -1939,8 +2215,8 @@ def extract_inline_math_for_block(
     # Quick exit if block has zero math fonts, zero math Unicode chars, zero math-bold vectors,
     # and zero sub/superscript size drops.
     block_has_math_font = any(_MATH_FONT_RE.search(str(sp.get("font", ""))) for sp in all_spans)
-    has_signal = block_has_math_font
-    if not has_signal:
+    legacy_has_signal = block_has_math_font
+    if not legacy_has_signal:
         for sp in all_spans:
             st = str(sp.get("text", "")).strip()
             if not st:
@@ -1953,9 +2229,24 @@ def extract_inline_math_for_block(
                 or (sz <= body_font_size * 0.85 and len(st) <= 6)
                 or any(_is_math_unicode_char(c) for c in st)
             ):
-                has_signal = True
+                legacy_has_signal = True
                 break
-    if not has_signal:
+    has_c1_potential = False
+    for _sp_i, _sp_b in enumerate(all_spans):
+        _st_b = str(_sp_b.get("text", "")).rstrip()
+        if not _st_b or not _st_b[-1].isalpha():
+            continue
+        if not has_font_name_italic_evidence(str(_sp_b.get("font", ""))):
+            continue
+        for _sp_j in range(_sp_i + 1, min(len(all_spans), _sp_i + 3)):
+            _nxt_t = str(all_spans[_sp_j].get("text", "")).strip()
+            _nxt_sz = float(all_spans[_sp_j].get("size", body_font_size) or body_font_size)
+            if _nxt_t and _nxt_sz <= body_font_size * SCRIPT_SIZE_RATIO_MAX and len(_nxt_t) <= 8:
+                has_c1_potential = True
+                break
+        if has_c1_potential:
+            break
+    if not (legacy_has_signal or has_c1_potential):
         return None
 
     # Step 1: Cluster spans into visual prose lines by main-text baseline `origin_y`
@@ -2007,6 +2298,7 @@ def extract_inline_math_for_block(
 
     inline_entries: list[dict[str, Any]] = []
     rendered_lines: list[str] = []
+    prior_line_trailing_hyphen = False
 
     for li, v_spans in enumerate(visual_lines):
         if not v_spans:
@@ -2015,9 +2307,54 @@ def extract_inline_math_for_block(
         v_spans = [dict(sp) for sp in v_spans]
         v_spans.sort(key=lambda sp: (float(sp["bbox"][0]), float(sp["bbox"][1])))
 
+        # Stage 16 C1 publisher-italic variable+script line analysis + dual-script/fraction safeguards
+        line_prior_hyphen = prior_line_trailing_hyphen
+        c1_line = analyze_line_publisher_italic_c1(
+            v_spans,
+            all_spans=all_spans,
+            hbars=hbars,
+            base_y=base_y,
+            body_font_size=body_font_size,
+            prior_line_trailing_hyphen=line_prior_hyphen,
+            math_font_re=_MATH_FONT_RE,
+        )
+        # Lazy page-clip safeguard: when C1 sees candidate(s), check surrounding page spans
+        # so split-block dual scripts (e.g. A_k^T) and split display-fraction denominators fail closed.
+        if c1_line.seeded_runs and page is not None:
+            pad_x = max(30.0, 3.0 * body_font_size)
+            pad_y = max(24.0, 2.5 * body_font_size)
+            ux0 = min(t.run_bbox[0] for t in c1_line.seeded_runs) - pad_x
+            uy0 = min(t.run_bbox[1] for t in c1_line.seeded_runs) - pad_y
+            ux1 = max(t.run_bbox[2] for t in c1_line.seeded_runs) + pad_x
+            uy1 = max(t.run_bbox[3] for t in c1_line.seeded_runs) + pad_y
+            nearby_spans = _extract_nearby_page_spans(
+                page, display_list, fitz.Rect(ux0, uy0, ux1, uy1)
+            )
+            if nearby_spans:
+                c1_line = analyze_line_publisher_italic_c1(
+                    v_spans,
+                    all_spans=[*all_spans, *nearby_spans],
+                    hbars=hbars,
+                    base_y=base_y,
+                    body_font_size=body_font_size,
+                    prior_line_trailing_hyphen=line_prior_hyphen,
+                    math_font_re=_MATH_FONT_RE,
+                )
+        prior_line_trailing_hyphen = False
+        for _tail_cand in reversed(v_spans):
+            _t_txt = str(_tail_cand.get("text", "")).rstrip()
+            if not _t_txt:
+                continue
+            if _t_txt.endswith(("-", "\u2010", "\u00ad")) and not _MATH_FONT_RE.search(str(_tail_cand.get("font", ""))):
+                prior_line_trailing_hyphen = True
+            break
+
         # Classify spans on this visual line as math / connector / prose
         n_sp = len(v_spans)
-        is_math = [_is_math_span_token(sp, base_y, body_font_size) for sp in v_spans]
+        if legacy_has_signal:
+            is_math = [_is_math_span_token(sp, base_y, body_font_size) for sp in v_spans]
+        else:
+            is_math = [False] * n_sp
         is_conn = [_is_math_connector_span(sp) for sp in v_spans]
 
         # Build contiguous math runs: start at math span (or function name like "max(" directly before math),
@@ -2138,15 +2475,163 @@ def extract_inline_math_for_block(
                     _append_valid_run(start, end)
             idx = max(end, idx + 1)
 
+        # Filter isolated Guard C suppressed non-math orphan runs post-`runs`
+        # (after `_append_valid_run` has already dropped contiguous prose runs).
+        if c1_line.suppressed_nonmath_script_indices and runs:
+            kept_runs: list[tuple[int, int]] = []
+            for rs, re_ in runs:
+                non_ws_indices = [i for i in range(rs, re_) if str(v_spans[i].get("text", "")).strip()]
+                if non_ws_indices and all(
+                    i in c1_line.suppressed_nonmath_script_indices
+                    and not _MATH_FONT_RE.search(str(v_spans[i].get("font", "")))
+                    and not _is_bold_vector_token(
+                        str(v_spans[i].get("text", "")).strip(),
+                        str(v_spans[i].get("font", "")),
+                        block_has_math_font=block_has_math_font,
+                    )
+                    and str(v_spans[i].get("text", "")).strip() not in _ACCENT_CHARS
+                    and not any(_is_math_unicode_char(c) for c in str(v_spans[i].get("text", "")).strip())
+                    and str(v_spans[i].get("text", "")).strip()[0] not in C5A_SIGN_CHARS
+                    for i in non_ws_indices
+                ):
+                    continue
+                kept_runs.append((rs, re_))
+            runs = kept_runs
+
+        # Reconcile Stage 16 C1 seeded runs without overriding enclosing math runs
+        c1_run_map: dict[int, C1SeededTerm] = {}
+        if c1_line.seeded_runs:
+            new_runs = list(runs)
+            for term in c1_line.seeded_runs:
+                term_indices = set(range(term.base_idx, term.end_idx))
+                overlapping = [
+                    (ri, rs, re_)
+                    for ri, (rs, re_) in enumerate(new_runs)
+                    if set(range(rs, re_)) & term_indices
+                ]
+                owned_by_math_run = False
+                drop_run_indices: list[int] = []
+                for ri, rs, re_ in overlapping:
+                    ov_set = set(range(rs, re_))
+                    if term.base_idx in ov_set or not ov_set.issubset(set(term.script_indices)):
+                        owned_by_math_run = True
+                        break
+                    for m_idx in range(rs, re_):
+                        m_sp = v_spans[m_idx]
+                        m_fn = str(m_sp.get("font", ""))
+                        m_st = str(m_sp.get("text", "")).strip()
+                        if (
+                            _MATH_FONT_RE.search(m_fn)
+                            or any(_is_math_unicode_char(c) for c in m_st)
+                            or (m_st and m_st[0] in C5A_SIGN_CHARS)
+                        ):
+                            owned_by_math_run = True
+                            break
+                    if owned_by_math_run:
+                        break
+                    drop_run_indices.append(ri)
+                if owned_by_math_run:
+                    continue
+                for ri in sorted(drop_run_indices, reverse=True):
+                    new_runs.pop(ri)
+                new_runs.append((term.base_idx, term.end_idx))
+                c1_run_map[term.base_idx] = term
+            new_runs.sort(key=lambda pair: pair[0])
+            runs = new_runs
+
         # Emit line text replacing nontrivial math runs with [[IMATH_NNN]]
         run_starts = {s: e for s, e in runs}
+        run_starts_end_indices = {e - 1 for _, e in runs if e > 0}
         line_out: list[str] = []
         prev_end_x1: float | None = None
         k = 0
         while k < n_sp:
             if k in run_starts:
                 r_end = run_starts[k]
+                c1_term = c1_run_map.get(k)
+                if c1_term is not None:
+                    rx0, _, rx1, _ = c1_term.run_bbox
+                    need_gap_ws = (
+                        prev_end_x1 is not None
+                        and (rx0 - prev_end_x1) >= 1.8
+                        and line_out
+                        and not line_out[-1].endswith((" ", "(", "[", "{"))
+                    )
+                    lead_p = c1_term.base_lead_prefix
+                    lead_ws = "" if lead_p else (" " if need_gap_ws else "")
+                    trail_ws = " " if c1_term.tail_ws else ""
+                    imath_counter[0] += 1
+                    tok = f"[[IMATH_{imath_counter[0]:03d}]]"
+                    entry: dict[str, Any] = {
+                        "token": tok,
+                        "use_image": False,
+                        "typst": c1_term.typst_expr,
+                        "fallback_text": c1_term.fallback_text,
+                        "c1_guard": c1_term.to_metadata(),
+                    }
+                    set_math_status(
+                        entry,
+                        MathStatus.NATIVE_UNVERIFIED,
+                        requires_verification=True,
+                    )
+                    inline_entries.append(entry)
+                    line_out.append(f"{lead_ws}{lead_p}{tok}{trail_ws}")
+                    prev_end_x1 = rx1
+                    k = r_end
+                    continue
                 run_sp = [dict(sp) for sp in v_spans[k:r_end]]
+
+                # (0) Pre-run numeric-base peel for standalone signed exponents (`10⁻⁶`, `10⁻¹⁵`)
+                # where regular-font digits immediately precede a raised small-size C5a sign
+                # (allowing an intervening MuPDF-synthesized whitespace span within 4.0pt).
+                if (
+                    k > 0
+                    and line_out
+                    and run_sp
+                ):
+                    r0_txt = str(run_sp[0].get("text", "")).lstrip()
+                    r0_sz = float(run_sp[0].get("size", body_font_size) or body_font_size)
+                    r0_oy = _span_oy(run_sp[0])
+                    prev_idx = k - 1
+                    ws_count = 0
+                    while prev_idx >= 0 and not str(v_spans[prev_idx].get("text", "")).strip():
+                        ws_count += 1
+                        prev_idx -= 1
+                    if (
+                        prev_idx >= 0
+                        and prev_idx not in run_starts_end_indices
+                        and len(line_out) > ws_count
+                    ):
+                        prev_sp = v_spans[prev_idx]
+                        gap_prev = float(run_sp[0]["bbox"][0]) - float(prev_sp["bbox"][2])
+                        if (
+                            r0_txt
+                            and r0_txt[0] in C5A_SIGN_CHARS
+                            and r0_sz <= body_font_size * 0.88
+                            and (base_y - r0_oy) > 0.03 * body_font_size
+                            and -1.5 <= gap_prev <= 4.0
+                        ):
+                            prev_raw = str(prev_sp.get("text", ""))
+                            m_base = re.match(r"^(.*?)(\d+(?:\.\d+)?)$", prev_raw)
+                            if m_base and (not m_base.group(1) or not m_base.group(1)[-1].isalpha()):
+                                prefix_part, base_num = m_base.group(1), m_base.group(2)
+                                lo_idx = len(line_out) - 1 - ws_count
+                                tail_out = line_out[lo_idx]
+                                if tail_out.endswith(base_num):
+                                    prefix_out = tail_out[: len(tail_out) - len(base_num)]
+                                    if (not prefix_out) or (not prefix_out[-1].isalpha()):
+                                        line_out[lo_idx] = prefix_out
+                                        for _ in range(ws_count):
+                                            line_out.pop()
+                                        pb = list(prev_sp["bbox"])
+                                        split_frac = len(prefix_part) / max(1, len(prev_raw))
+                                        split_x = float(pb[0]) + (float(pb[2]) - float(pb[0])) * split_frac
+                                        base_sp = dict(prev_sp)
+                                        base_sp["text"] = base_num
+                                        base_sp["bbox"] = [split_x, pb[1], pb[2], pb[3]]
+                                        prev_sp["text"] = prefix_part
+                                        prev_sp["bbox"] = [pb[0], pb[1], split_x, pb[3]]
+                                        run_sp.insert(0, base_sp)
 
                 # (1) If run ends on a binary/relational operator and next span starts with a numeric
                 # operand (e.g. `z ≤` + `0,` or `= ` + `1.`), peel the numeric operand into `run_sp`.
@@ -2325,6 +2810,77 @@ def extract_inline_math_for_block(
                 if is_nontrivial:
                     imath_counter[0] += 1
                     tok = f"[[IMATH_{imath_counter[0]:03d}]]"
+                    c5a_res = check_spans_c5a_with_2d_decomposition(
+                        run_sp,
+                        hbars=hbars,
+                        body_font_size=body_font_size,
+                        page=page,
+                        line_context_spans=v_spans,
+                        block_id=block_id,
+                        structural_context_kind="STANDALONE_INLINE",
+                    )
+                    if c5a_res.intercepted:
+                        # OD-4 Option B: never emit unverified/corrupted native Typst; preserve source via 300 DPI crop
+                        _, fallback_txt = _compile_1d_run_to_typst(run_sp, base_y, body_font_size)
+                        typst_expr = ""
+                        crop_res = None
+                        if page is not None and assets_dir is not None:
+                            crop_name = f"imath_{block_id}_{imath_counter[0]:03d}"
+                            crop_res = _render_inline_math_crop(
+                                page=page,
+                                bbox=r_bbox,
+                                base_y=base_y,
+                                assets_dir=assets_dir,
+                                crop_name=crop_name,
+                                dpi=300,
+                                display_list=display_list,
+                            )
+                        c5a_meta = c5a_res.to_metadata()
+                        c5a_reason = f"c5a_ambiguous:{c5a_res.reason or 'signed_exponent_fail_closed'}"
+                        if crop_res is not None:
+                            img_path, px_w, px_h, b_ratio = crop_res
+                            entry = {
+                                "token": tok,
+                                "use_image": True,
+                                "asset_path": img_path,
+                                "width": px_w,
+                                "height": px_h,
+                                "dpi": 300,
+                                "baseline_ratio": b_ratio,
+                                "bbox": [round(float(c), 2) for c in r_bbox],
+                                "typst": "",
+                                "fallback_text": fallback_txt or raw_joined,
+                                "c5a_guard": c5a_meta,
+                            }
+                            set_math_status(
+                                entry,
+                                MathStatus.RASTER_FALLBACK,
+                                reason=c5a_reason,
+                                requires_verification=True,
+                            )
+                        else:
+                            entry = {
+                                "token": tok,
+                                "use_image": False,
+                                "typst": "",
+                                "fallback_text": fallback_txt or raw_joined,
+                                "c5a_guard": c5a_meta,
+                            }
+                            set_math_status(
+                                entry,
+                                MathStatus.RECONSTRUCTION_FAILED,
+                                reason=c5a_reason,
+                                requires_verification=True,
+                            )
+                        inline_entries.append(entry)
+                        line_out.append(
+                            f"{lead_ws}{lead_prose_prefix}{tok}{trail_prose_suffix}"
+                            + (popped_trail_ws if trail_prose_suffix else trail_ws)
+                        )
+                        prev_end_x1 = rx1
+                        k = r_end
+                        continue
+
                     if has_2d and not allow_image_crop:
                         typst_expr, fallback_txt = reconstruct_spans_to_typst_math(
                             run_sp,
@@ -2332,6 +2888,10 @@ def extract_inline_math_for_block(
                             base_y=base_y,
                             body_font_size=body_font_size,
                             is_display=False,
+                            page=page,
+                            region_bbox=r_bbox,
+                            line_context_spans=v_spans,
+                            block_id=block_id,
                         )
                         crop_res = None
                     else:
@@ -2364,9 +2924,16 @@ def extract_inline_math_for_block(
                             "height": px_h,
                             "dpi": 300,
                             "baseline_ratio": b_ratio,
+                            "bbox": [round(float(c), 2) for c in r_bbox],
                             "typst": typst_expr,
                             "fallback_text": fallback_txt or raw_joined,
                         }
+                        set_math_status(
+                            entry,
+                            MathStatus.RASTER_FALLBACK,
+                            reason="inline_math_raster_crop_fallback",
+                            requires_verification=True,
+                        )
                     else:
                         entry = {
                             "token": tok,
@@ -2374,6 +2941,19 @@ def extract_inline_math_for_block(
                             "typst": typst_expr,
                             "fallback_text": fallback_txt or raw_joined,
                         }
+                        if typst_expr:
+                            set_math_status(
+                                entry,
+                                MathStatus.NATIVE_UNVERIFIED,
+                                requires_verification=True,
+                            )
+                        else:
+                            set_math_status(
+                                entry,
+                                MathStatus.RECONSTRUCTION_FAILED,
+                                reason="inline_math_reconstruction_empty",
+                                requires_verification=True,
+                            )
                     inline_entries.append(entry)
                     line_out.append(
                         f"{lead_ws}{lead_prose_prefix}{tok}{trail_prose_suffix}"
@@ -2830,6 +3410,7 @@ def _compile_1d_nodes(
     nodes: list[dict[str, Any]],
     base_y: float | None,
     body_font_size: float,
+    c5a_ctx: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Compile a single horizontal row of raw/composite nodes into `(typst_expr, fallback)`."""
     if not nodes:
@@ -2841,6 +3422,18 @@ def _compile_1d_nodes(
         default=body_font_size,
     )
     ref_sz = min(body_font_size, local_raw_max)
+
+    if c5a_ctx is not None:
+        c5a_res = evaluate_production_1d_nodes_c5a(
+            ordered,
+            body_font_size=ref_sz,
+            page=c5a_ctx.get("page"),
+            line_context_spans=c5a_ctx.get("line_context_spans") or (),
+            block_id=str(c5a_ctx.get("block_id") or "blk_0"),
+            structural_context_kind=str(c5a_ctx.get("structural_context_kind") or "DISPLAY_EQUATION"),
+        )
+        if c5a_res.intercepted:
+            raise _C5aGuardIntercepted(c5a_res)
 
     if base_y is None:
         main_oys = [
@@ -2928,6 +3521,7 @@ def _fold_fraction_bars(
     nodes: list[dict[str, Any]],
     bars: list[tuple[float, float, float]],
     body_font_size: float,
+    c5a_ctx: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Fold numerator/denominator clusters around vector fraction bars into `frac(num, den)` atoms."""
     if not nodes or not bars:
@@ -3037,8 +3631,9 @@ def _fold_fraction_bars(
             ob for oi, ob in enumerate(local_bars)
             if oi < b_idx and ob[0] >= bx0 - 3.0 and ob[2] <= bx1 + 3.0 and ob[1] > by + 2.0 and ob[1] < lower_wall
         ]
-        num_t, num_f = _reconstruct_nodes_to_typst(num_nodes, num_bars, body_font_size, is_display=False)
-        den_t, den_f = _reconstruct_nodes_to_typst(den_nodes, den_bars, body_font_size, is_display=False)
+        frac_ctx = _with_c5a_ctx_kind(c5a_ctx, "NESTED_FRACTION")
+        num_t, num_f = _reconstruct_nodes_to_typst(num_nodes, num_bars, body_font_size, is_display=False, c5a_ctx=frac_ctx)
+        den_t, den_f = _reconstruct_nodes_to_typst(den_nodes, den_bars, body_font_size, is_display=False, c5a_ctx=frac_ctx)
         if not num_t or not den_t:
             continue
 
@@ -3096,6 +3691,7 @@ def _fold_delimiters_and_cases(
     nodes: list[dict[str, Any]],
     bars: list[tuple[float, float, float]],
     body_font_size: float,
+    c5a_ctx: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Collapse tall CMEX bracketed matrices/vectors (`mat(...)`, `lr(...)`) and piecewise braces (`cases(...)`)."""
     cur = list(nodes)
@@ -3155,7 +3751,9 @@ def _fold_delimiters_and_cases(
         if not rows:
             typ_s, fb_s = f'lr({delim_ch} {delim_ch})', f"{delim_ch}{delim_ch}"
         elif len(rows) == 1:
-            row_t, row_f = _reconstruct_nodes_to_typst(rows[0], bars, body_font_size, is_display=False)
+            row_t, row_f = _reconstruct_nodes_to_typst(
+                rows[0], bars, body_font_size, is_display=False, c5a_ctx=_with_c5a_ctx_kind(c5a_ctx, "BRACKETED_GROUP")
+            )
             close_ch = "]" if delim_ch == "[" else ")"
             typ_s = f"lr({delim_ch} {row_t} {close_ch})"
             fb_s = f"{delim_ch}{row_f}{close_ch}"
@@ -3178,6 +3776,7 @@ def _fold_delimiters_and_cases(
             num_cols = len(col_spec) if col_spec else 1
             compiled_rows: list[str] = []
             fb_rows: list[str] = []
+            cell_ctx = _with_c5a_ctx_kind(c5a_ctx, "MATRIX_CELL")
             for r in rows:
                 row_cells = _split_matrix_row_cells(r, col_spec)
                 if len(row_cells) < num_cols:
@@ -3189,7 +3788,7 @@ def _fold_delimiters_and_cases(
                         c_typ.append("")
                         c_fb.append("")
                     else:
-                        ct, cf = _reconstruct_nodes_to_typst(c_nodes, bars, body_font_size, is_display=False)
+                        ct, cf = _reconstruct_nodes_to_typst(c_nodes, bars, body_font_size, is_display=False, c5a_ctx=cell_ctx)
                         # Clean trailing comma between matrix columns if PdfTeX left one
                         if ct.endswith(",") and num_cols >= 2:
                             ct = ct[:-1].strip()
@@ -3254,13 +3853,14 @@ def _fold_delimiters_and_cases(
                 if gap > best_gap:
                     best_gap = gap
                     best_gap_i = gi
+            cases_ctx = _with_c5a_ctx_kind(c5a_ctx, "CASES_BRANCH")
             if best_gap_i is not None:
-                left_t, left_f = _compile_1d_nodes(r_sorted[: best_gap_i + 1], None, body_font_size)
-                right_t, right_f = _compile_1d_nodes(r_sorted[best_gap_i + 1 :], None, body_font_size)
+                left_t, left_f = _compile_1d_nodes(r_sorted[: best_gap_i + 1], None, body_font_size, c5a_ctx=cases_ctx)
+                right_t, right_f = _compile_1d_nodes(r_sorted[best_gap_i + 1 :], None, body_font_size, c5a_ctx=cases_ctx)
                 case_rows_t.append(f"{left_t} & quad {right_t}")
                 case_rows_f.append(f"{left_f} ({right_f})")
             else:
-                rt, rf = _compile_1d_nodes(r_sorted, None, body_font_size)
+                rt, rf = _compile_1d_nodes(r_sorted, None, body_font_size, c5a_ctx=cases_ctx)
                 case_rows_t.append(rt)
                 case_rows_f.append(rf)
         drop = set(interior_idx) | {brace_idx}
@@ -3289,6 +3889,7 @@ def _fold_delimiters_and_cases(
 def _fold_big_ops(
     nodes: list[dict[str, Any]],
     body_font_size: float,
+    c5a_ctx: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Attach stacked or side limits (`_lower`, `^upper`) to CMEX big operators (`sum`, `product`, `integral`)."""
     cur = list(nodes)
@@ -3346,11 +3947,12 @@ def _fold_big_ops(
                 if abs(n["y1"] - op["y1"]) <= 10.0 or n["y0"] >= op["y1"] - 2.0:
                     lower_idx.append(i)
 
+        lim_ctx = _with_c5a_ctx_kind(c5a_ctx, "BIG_OP_LIMIT")
         lower_t, lower_f = (
-            _compile_1d_nodes([cur[i] for i in lower_idx], None, body_font_size) if lower_idx else ("", "")
+            _compile_1d_nodes([cur[i] for i in lower_idx], None, body_font_size, c5a_ctx=lim_ctx) if lower_idx else ("", "")
         )
         upper_t, upper_f = (
-            _compile_1d_nodes([cur[i] for i in upper_idx], None, body_font_size) if upper_idx else ("", "")
+            _compile_1d_nodes([cur[i] for i in upper_idx], None, body_font_size, c5a_ctx=lim_ctx) if upper_idx else ("", "")
         )
         typ_s = op_t
         fb_s = op_f
@@ -3390,13 +3992,14 @@ def _reconstruct_nodes_to_typst(
     body_font_size: float,
     *,
     is_display: bool = True,
+    c5a_ctx: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Recursively reconstruct normalized math nodes into `(typst_expr, fallback_text)`."""
     if not nodes:
         return "", ""
-    cur = _fold_fraction_bars(nodes, bars, body_font_size)
-    cur = _fold_delimiters_and_cases(cur, bars, body_font_size)
-    cur = _fold_big_ops(cur, body_font_size)
+    cur = _fold_fraction_bars(nodes, bars, body_font_size, c5a_ctx=c5a_ctx)
+    cur = _fold_delimiters_and_cases(cur, bars, body_font_size, c5a_ctx=c5a_ctx)
+    cur = _fold_big_ops(cur, body_font_size, c5a_ctx=c5a_ctx)
 
     if is_display and len(cur) >= 2:
         rows = _cluster_nodes_by_rows(cur, body_font_size)
@@ -3404,13 +4007,44 @@ def _reconstruct_nodes_to_typst(
             line_ts: list[str] = []
             line_fs: list[str] = []
             for r in rows:
-                lt, lf = _compile_1d_nodes(r, None, body_font_size)
+                lt, lf = _compile_1d_nodes(r, None, body_font_size, c5a_ctx=c5a_ctx)
                 if lt:
                     line_ts.append(lt)
                     line_fs.append(lf)
             return " \\ ".join(line_ts), "\n".join(line_fs)
 
-    return _compile_1d_nodes(cur, None, body_font_size)
+    return _compile_1d_nodes(cur, None, body_font_size, c5a_ctx=c5a_ctx)
+
+
+def check_spans_c5a_with_2d_decomposition(
+    spans: list[dict[str, Any]],
+    *,
+    hbars: list[dict[str, Any]] | None = None,
+    body_font_size: float = 10.5,
+    page: fitz.Page | None = None,
+    line_context_spans: list[dict[str, Any]] | None = None,
+    block_id: str = "blk_0",
+    structural_context_kind: str = "STANDALONE_INLINE",
+) -> ProductionC5aGuardResult:
+    """Run C5a leaf evaluation after `_split_and_prepare_raw_nodes` + 2D fraction/matrix/big-op folding."""
+    if not spans or not any(ch in C5A_SIGN_CHARS for sp in spans for ch in str(sp.get("text", ""))):
+        return ProductionC5aGuardResult(intercepted=False)
+    nodes = _split_and_prepare_raw_nodes(spans, body_font_size)
+    nodes = _combine_multi_piece_cmex(nodes, body_font_size)
+    norm_bars = _normalize_hbars_list(hbars)
+    c5a_ctx = {
+        "page": page,
+        "line_context_spans": line_context_spans or (),
+        "block_id": block_id,
+        "structural_context_kind": structural_context_kind,
+    }
+    try:
+        _reconstruct_nodes_to_typst(
+            nodes, norm_bars, body_font_size, is_display=False, c5a_ctx=c5a_ctx
+        )
+    except _C5aGuardIntercepted as exc:
+        return exc.result
+    return ProductionC5aGuardResult(intercepted=False)
 
 
 def reconstruct_spans_to_typst_math(
@@ -3420,14 +4054,33 @@ def reconstruct_spans_to_typst_math(
     base_y: float | None = None,
     body_font_size: float = 10.5,
     is_display: bool = True,
+    page: fitz.Page | None = None,
+    region_bbox: list[float] | None = None,
+    line_context_spans: list[dict[str, Any]] | None = None,
+    block_id: str = "blk_0",
+    guard_diagnostics_out: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Reconstruct PyMuPDF span dicts + horizontal fraction bars into native Typst math."""
+    del base_y, region_bbox
     nodes = _split_and_prepare_raw_nodes(spans, body_font_size)
     nodes = _combine_multi_piece_cmex(nodes, body_font_size)
     norm_bars = _normalize_hbars_list(hbars)
-    typst_s, fb_s = _reconstruct_nodes_to_typst(
-        nodes, norm_bars, body_font_size, is_display=is_display
-    )
+    c5a_ctx = {
+        "page": page,
+        "line_context_spans": line_context_spans or (),
+        "block_id": block_id,
+        "structural_context_kind": "DISPLAY_EQUATION" if is_display else "TABLE_CELL",
+    }
+    try:
+        typst_s, fb_s = _reconstruct_nodes_to_typst(
+            nodes, norm_bars, body_font_size, is_display=is_display, c5a_ctx=c5a_ctx
+        )
+    except _C5aGuardIntercepted as exc:
+        if guard_diagnostics_out is not None:
+            guard_diagnostics_out.update(exc.result.to_metadata())
+        _, fb_raw = _compile_1d_nodes(nodes, None, body_font_size, c5a_ctx=None)
+        raw_fb = fb_raw or " ".join(str(sp.get("text", "")).strip() for sp in spans if str(sp.get("text", "")).strip())
+        return "", raw_fb.strip()
     if not is_display and typst_s:
         typst_s = typst_s.replace(" \\ ", " ")
     if "\u20d7" in typst_s:
@@ -3446,6 +4099,8 @@ def reconstruct_block_to_typst_math(
     page_drawings: list[dict[str, Any]] | None = None,
     prefiltered_hbars: list[dict[str, Any]] | None = None,
     body_font_size: float = 10.5,
+    block_id: str = "blk_0",
+    guard_diagnostics_out: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Reconstruct a PyMuPDF text block dict (e.g., display equation) into native Typst math."""
     spans: list[dict[str, Any]] = []
@@ -3460,31 +4115,38 @@ def reconstruct_block_to_typst_math(
                     seen_sp.add((txt_s, round(float(bb[0])), round(float(bb[1])), round(float(bb[2])), round(float(bb[3]))))
     if not spans:
         return "", ""
-    if page is not None:
-        s_boxes = [sp.get("bbox") for sp in spans if sp.get("bbox") and len(sp["bbox"]) == 4]
-        if s_boxes:
-            clip_r = fitz.Rect(
-                min(float(b[0]) for b in s_boxes) - 12.0,
-                min(float(b[1]) for b in s_boxes) - 4.0,
-                max(float(b[2]) for b in s_boxes) + 12.0,
-                max(float(b[3]) for b in s_boxes) + 4.0,
-            )
-            pdict = page.get_text("dict", clip=clip_r) or {}
-            for blk in pdict.get("blocks", []):
-                if blk.get("type") != 0:
-                    continue
-                for ln in blk.get("lines", []):
-                    for sp in ln.get("spans", []):
-                        if "CMEX" not in str(sp.get("font", "")).upper():
-                            continue
-                        txt_s = str(sp.get("text", "")).strip()
-                        bb = sp.get("bbox")
-                        if not txt_s or not bb or len(bb) != 4:
-                            continue
-                        sig = (txt_s, round(float(bb[0])), round(float(bb[1])), round(float(bb[2])), round(float(bb[3])))
-                        if sig not in seen_sp:
-                            seen_sp.add(sig)
-                            spans.append(sp)
+    reg_bbox: list[float] | None = None
+    s_boxes = [sp.get("bbox") for sp in spans if sp.get("bbox") and len(sp["bbox"]) == 4]
+    if s_boxes:
+        reg_bbox = [
+            min(float(b[0]) for b in s_boxes),
+            min(float(b[1]) for b in s_boxes),
+            max(float(b[2]) for b in s_boxes),
+            max(float(b[3]) for b in s_boxes),
+        ]
+    if page is not None and s_boxes:
+        clip_r = fitz.Rect(
+            reg_bbox[0] - 12.0,
+            reg_bbox[1] - 4.0,
+            reg_bbox[2] + 12.0,
+            reg_bbox[3] + 4.0,
+        )
+        pdict = page.get_text("dict", clip=clip_r) or {}
+        for blk in pdict.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                for sp in ln.get("spans", []):
+                    if "CMEX" not in str(sp.get("font", "")).upper():
+                        continue
+                    txt_s = str(sp.get("text", "")).strip()
+                    bb = sp.get("bbox")
+                    if not txt_s or not bb or len(bb) != 4:
+                        continue
+                    sig = (txt_s, round(float(bb[0])), round(float(bb[1])), round(float(bb[2])), round(float(bb[3])))
+                    if sig not in seen_sp:
+                        seen_sp.add(sig)
+                        spans.append(sp)
     if prefiltered_hbars is not None:
         hbars = prefiltered_hbars
     elif page_drawings is not None:
@@ -3494,7 +4156,14 @@ def reconstruct_block_to_typst_math(
     else:
         hbars = []
     return reconstruct_spans_to_typst_math(
-        spans, hbars=hbars, body_font_size=body_font_size, is_display=True
+        spans,
+        hbars=hbars,
+        body_font_size=body_font_size,
+        is_display=True,
+        page=page,
+        region_bbox=reg_bbox,
+        block_id=block_id,
+        guard_diagnostics_out=guard_diagnostics_out,
     )
 
 
@@ -3504,6 +4173,8 @@ def reconstruct_region_to_typst_math(
     *,
     prefiltered_hbars: list[dict[str, Any]] | None = None,
     body_font_size: float = 10.5,
+    block_id: str = "blk_0",
+    guard_diagnostics_out: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Reconstruct math spans + fraction bars inside a PDF rectangle (e.g. a table cell) into Typst math."""
     if not rect or len(rect) != 4:
@@ -3537,5 +4208,12 @@ def reconstruct_region_to_typst_math(
         ):
             local_hbars.append(d)
     return reconstruct_spans_to_typst_math(
-        spans, hbars=local_hbars, body_font_size=body_font_size, is_display=True
+        spans,
+        hbars=local_hbars,
+        body_font_size=body_font_size,
+        is_display=True,
+        page=page,
+        region_bbox=[float(v) for v in rect],
+        block_id=block_id,
+        guard_diagnostics_out=guard_diagnostics_out,
     )

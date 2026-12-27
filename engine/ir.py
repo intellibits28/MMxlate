@@ -57,10 +57,77 @@ class ValidationStatus(str, Enum):
     FAILED = "failed"
 
 
+class MathStatus(str, Enum):
+    NATIVE_VERIFIED = "native_verified"
+    NATIVE_UNVERIFIED = "native_unverified"
+    SOURCE_PRESERVED = "source_preserved"
+    RASTER_FALLBACK = "raster_fallback"
+    RECONSTRUCTION_FAILED = "reconstruction_failed"
+
+
 BLOCK_TYPES: tuple[str, ...] = tuple(member.value for member in BlockType)
 TRANSLATION_STATUSES: tuple[str, ...] = tuple(member.value for member in TranslationStatus)
 VALIDATION_STATUSES: tuple[str, ...] = tuple(member.value for member in ValidationStatus)
+MATH_STATUSES: frozenset[str] = frozenset(member.value for member in MathStatus)
 CHAPTER_STATUSES: tuple[str, ...] = TRANSLATION_STATUSES
+
+
+def set_math_status(
+    formatting: dict[str, Any],
+    status: MathStatus | str,
+    *,
+    reason: str | None = None,
+    requires_verification: bool | None = None,
+) -> dict[str, Any]:
+    """Attach explicit math processing status metadata inside a formatting dict."""
+    status_val = status.value if isinstance(status, MathStatus) else str(status or "").strip()
+    if status_val not in MATH_STATUSES:
+        raise ValueError(f"Unsupported math_status: {status!r}")
+    formatting["math_status"] = status_val
+    clean_reason = str(reason).strip() if reason is not None else ""
+    if clean_reason:
+        formatting["math_fallback_reason"] = clean_reason
+    elif status_val == MathStatus.NATIVE_VERIFIED.value:
+        formatting.pop("math_fallback_reason", None)
+    if requires_verification is None:
+        formatting["math_requires_verification"] = status_val != MathStatus.NATIVE_VERIFIED.value
+    else:
+        formatting["math_requires_verification"] = bool(requires_verification)
+    return formatting
+
+
+def get_math_status(formatting: dict[str, Any] | None) -> str | None:
+    """Return a validated math_status value from formatting metadata, or None if absent/invalid."""
+    if not isinstance(formatting, dict):
+        return None
+    raw = formatting.get("math_status")
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    return val if val in MATH_STATUSES else None
+
+
+def has_explicit_raster_fallback(
+    formatting: dict[str, Any] | None,
+    *,
+    source_page: int | None = None,
+) -> bool:
+    """Return True iff formatting explicitly documents a source-preserving raster fallback with provenance."""
+    if not isinstance(formatting, dict):
+        return False
+    if get_math_status(formatting) != MathStatus.RASTER_FALLBACK.value:
+        return False
+    if not str(formatting.get("math_fallback_reason") or "").strip():
+        return False
+    if formatting.get("math_requires_verification") is not True:
+        return False
+    has_provenance = (
+        source_page is not None
+        or formatting.get("source_page") is not None
+        or bool(formatting.get("bbox"))
+        or bool(formatting.get("source_bbox"))
+    )
+    return has_provenance
 PDF_CLASSIFICATIONS: tuple[str, ...] = ("digital", "scanned", "mixed", "unknown")
 DETECTION_SOURCES: tuple[str, ...] = (
     "toc",

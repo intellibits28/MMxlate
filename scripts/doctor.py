@@ -195,7 +195,8 @@ def run_diagnostics() -> dict[str, Any]:
 
     missing_req_pkgs = [p["pip"] for p in packages if p["required"] and not p["installed"]]
     missing_req_tools = [t["name"] for t in tools if t["required"] and not t["installed"]]
-    ready = bool(py_ok and not missing_req_pkgs and not missing_req_tools)
+    python_ready = bool(py_ok and not missing_req_pkgs and DEFAULT_STYLE_PATH.exists())
+    ready = bool(python_ready and not missing_req_tools)
 
     return {
         "platform": plat,
@@ -218,6 +219,7 @@ def run_diagnostics() -> dict[str, Any]:
         "missing_required_packages": missing_req_pkgs,
         "missing_required_tools": missing_req_tools,
         "install_hints": _install_hints(plat),
+        "python_ready": python_ready,
         "ready": ready,
     }
 
@@ -273,6 +275,11 @@ def _print_human_report(report: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Check MMxlate runtime dependencies, fonts, and CLI agents.")
     parser.add_argument("--json", action="store_true", help="Output structured JSON diagnostics.")
+    parser.add_argument(
+        "--check-python-only",
+        action="store_true",
+        help="Exit 0 when Python version, required Python packages, and STYLE.md are valid (ignores optional external tools like Typst).",
+    )
     args = parser.parse_args(argv)
 
     report = run_diagnostics()
@@ -280,6 +287,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         _print_human_report(report)
+    if args.check_python_only:
+        return 0 if report["python_ready"] else 1
     return 0 if report["ready"] else 1
 
 

@@ -14,8 +14,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from engine.ir import ChapterInfo, ContentBlock, DocumentIR
-from processors.mathematics import wrap_burmese_in_typst_math
+from engine.ir import ChapterInfo, ContentBlock, DocumentIR, MathStatus, set_math_status
+from exporters.override_registry import (
+    MATRIX_CALCULUS_SOURCE_SHA256,
+    VerifiedOverrideRegistry,
+    build_matrix_calculus_override_registry,
+    is_valid_sha256,
+)
+from processors.mathematics import render_equation_crop, wrap_burmese_in_typst_math
 from engine.notes import CATEGORY_LABELS_MY, MODEL_SUSPECTED_DISCLAIMER_MY
 
 logger = logging.getLogger(__name__)
@@ -513,8 +519,12 @@ _VERIFIED_V3_BLOCK_MARKUP: dict[str, str] = {
 
 def _select_verified_overrides(
     doc_id: str | None,
+    source_sha256: str | None = None,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
-    """Select verified Matrix Calculus overrides scoped by doc_id."""
+    """Select verified Matrix Calculus overrides only when both doc_id and source_sha256 validate."""
+    src_clean = (source_sha256 or "").strip().lower()
+    if not is_valid_sha256(src_clean) or src_clean != MATRIX_CALCULUS_SOURCE_SHA256:
+        return ({}, {}, {}, {}, {})
     if doc_id == "the_matrix_calculus_you_need_for_deep_le_5ec0f6fc_v3":
         return (
             _VERIFIED_V3_IMATH_TYPST,
@@ -535,6 +545,19 @@ def _select_verified_overrides(
             _MERGED_INTO_TABLE,
         )
     return ({}, {}, {}, {}, {})
+
+
+DEFAULT_VERIFIED_OVERRIDE_REGISTRY = build_matrix_calculus_override_registry(
+    v2_imath=_VERIFIED_IMATH_TYPST,
+    v2_display=_VERIFIED_DISPLAY_MATH,
+    v2_tables=_VERIFIED_TABLE_BLOCKS,
+    v2_markup=_VERIFIED_BLOCK_MARKUP,
+    v2_merged=_MERGED_INTO_TABLE,
+    v3_imath=_VERIFIED_V3_IMATH_TYPST,
+    v3_display=_VERIFIED_V3_DISPLAY_MATH,
+    v3_tables=_VERIFIED_V3_TABLE_BLOCKS,
+    v3_markup=_VERIFIED_V3_BLOCK_MARKUP,
+)
 
 
 _IMATH_TOKEN_RE = re.compile(r"(\[\[IMATH_\d{3,}\]\])")
@@ -590,6 +613,9 @@ def _render_rich_text_typst(
     failed_math_keys: set[str] | None = None,
     asset_stager: Any | None = None,
     verified_imath: dict[str, str] | None = None,
+    fallback_events: list[dict[str, Any]] | None = None,
+    block_id: str | None = None,
+    source_page: int | None = None,
 ) -> str:
     """Render text with inline `[[IMATH_NNN]]` Typst math (or inline 300-DPI crop) and Markdown links."""
     if not text:
@@ -629,20 +655,104 @@ def _render_rich_text_typst(
                             f'#box(baseline: {b_pct}%, image("{escape_typst_string(staged)}", height: {h_pt:.1f}pt));'
                         )
                     else:
+                        fail_reason = "inline_math_asset_stage_failed"
+                        set_math_status(
+                            entry,
+                            MathStatus.RECONSTRUCTION_FAILED,
+                            reason=fail_reason,
+                            requires_verification=True,
+                        )
+                        if fallback_events is not None:
+                            fallback_events.append(
+                                {
+                                    "block_id": block_id,
+                                    "source_page": source_page,
+                                    "token": part,
+                                    "scope": "inline",
+                                    "math_status": MathStatus.RECONSTRUCTION_FAILED.value,
+                                    "math_fallback_reason": fail_reason,
+                                    "math_requires_verification": True,
+                                }
+                            )
                         logger.warning(
-                            "Inline math crop %s failed to stage (%r); falling back to plain text",
+                            "Inline math crop %s failed to stage (%r); marking reconstruction_failed",
                             part,
                             asset_p,
                         )
-                        rendered.append(_escape_typst_inline(fb))
+                        label = fb if fb else part
+                        rendered.append(
+                            f'#box(fill: rgb("#fffbeb"), stroke: 0.4pt + rgb("#b45309"), '
+                            f'inset: (x: 2pt, y: 0.5pt), radius: 1pt)[{_escape_typst_inline(label)}]'
+                        )
                     continue
                 typst_expr = str(entry.get("typst") or "").strip()
                 key = f"inline:{part}"
-                if typst_expr and (not failed_math_keys or key not in failed_math_keys):
+                rejected = bool(failed_math_keys and key in failed_math_keys)
+                if typst_expr and not rejected:
                     # No inner spaces around `$...$` keeps Typst math strictly inline
                     rendered.append(f"${wrap_burmese_in_typst_math(typst_expr)}$")
                 else:
-                    rendered.append(_escape_typst_inline(fb))
+                    reason = "inline_typst_compile_rejected" if rejected else "inline_typst_missing"
+                    staged = asset_stager(asset_p) if (asset_p and asset_stager is not None) else None
+                    if staged:
+                        set_math_status(
+                            entry,
+                            MathStatus.RASTER_FALLBACK,
+                            reason=reason,
+                            requires_verification=True,
+                        )
+                        if fallback_events is not None:
+                            fallback_events.append(
+                                {
+                                    "block_id": block_id,
+                                    "source_page": source_page,
+                                    "token": part,
+                                    "scope": "inline",
+                                    "math_status": MathStatus.RASTER_FALLBACK.value,
+                                    "math_fallback_reason": reason,
+                                    "math_requires_verification": True,
+                                }
+                            )
+                        px_h = float(entry.get("height", 0) or 0)
+                        dpi = float(entry.get("dpi", 300) or 300)
+                        nat_h = ((px_h * 72.0) / dpi) * 1.05 if px_h > 0 else 15.0
+                        h_pt = max(9.5, min(26.0, nat_h))
+                        b_ratio = float(entry.get("baseline_ratio", 0.28) or 0.28)
+                        b_pct = max(8, min(48, int(round(b_ratio * 100))))
+                        rendered.append(
+                            f'#box(baseline: {b_pct}%, image("{escape_typst_string(staged)}", height: {h_pt:.1f}pt));'
+                        )
+                    else:
+                        fail_reason = f"{reason}_and_crop_unavailable"
+                        set_math_status(
+                            entry,
+                            MathStatus.RECONSTRUCTION_FAILED,
+                            reason=fail_reason,
+                            requires_verification=True,
+                        )
+                        if fallback_events is not None:
+                            fallback_events.append(
+                                {
+                                    "block_id": block_id,
+                                    "source_page": source_page,
+                                    "token": part,
+                                    "scope": "inline",
+                                    "math_status": MathStatus.RECONSTRUCTION_FAILED.value,
+                                    "math_fallback_reason": fail_reason,
+                                    "math_requires_verification": True,
+                                }
+                            )
+                        logger.warning(
+                            "Inline math %s (block=%s) failed Typst rendering (%s); marking reconstruction_failed",
+                            part,
+                            block_id or "<unknown>",
+                            fail_reason,
+                        )
+                        label = fb if fb else part
+                        rendered.append(
+                            f'#box(fill: rgb("#fffbeb"), stroke: 0.4pt + rgb("#b45309"), '
+                            f'inset: (x: 2pt, y: 0.5pt), radius: 1pt)[{_escape_typst_inline(label)}]'
+                        )
             else:
                 # Never leak raw [[IMATH_NNN]] token into rendered PDF
                 rendered.append("")
@@ -658,10 +768,13 @@ def _render_enum_typst(
     failed_math_keys: set[str] | None = None,
     asset_stager: Any | None = None,
     verified_imath: dict[str, str] | None = None,
+    fallback_events: list[dict[str, Any]] | None = None,
+    block_id: str | None = None,
+    source_page: int | None = None,
 ) -> str:
     """Render an ordered list as a native Typst `#enum(...)` preserving exact item numbers."""
     item_lines = [
-        f"  enum.item({num})[{_render_rich_text_typst(body, inline_math=inline_math, failed_math_keys=failed_math_keys, asset_stager=asset_stager, verified_imath=verified_imath)}],"
+        f"  enum.item({num})[{_render_rich_text_typst(body, inline_math=inline_math, failed_math_keys=failed_math_keys, asset_stager=asset_stager, verified_imath=verified_imath, fallback_events=fallback_events, block_id=block_id, source_page=source_page)}],"
         for num, body in items
     ]
     return (
@@ -699,6 +812,9 @@ class ExportResult:
     mode: str = "full-book"
     chapter_pdfs: list[dict[str, Any]] = field(default_factory=list)
     translation_notes_rendered: int = 0
+    math_fallback_events: list[dict[str, Any]] = field(default_factory=list)
+    math_status_counts: dict[str, int] = field(default_factory=dict)
+    override_decisions: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _filter_active_notes(
@@ -1020,6 +1136,7 @@ class TypstPDFExporter:
         math_font: str = "DejaVu Math TeX Gyre",
         mono_font: str = "DejaVu Sans Mono",
         first_line_indent: str = "1.8em",
+        override_registry: VerifiedOverrideRegistry | None = None,
     ) -> None:
         self.font_paths = font_paths
         self.body_font = body_font
@@ -1027,6 +1144,11 @@ class TypstPDFExporter:
         self.math_font = math_font
         self.mono_font = mono_font
         self.first_line_indent = (first_line_indent or "1.8em").strip()
+        self.override_registry = (
+            override_registry
+            if override_registry is not None
+            else DEFAULT_VERIFIED_OVERRIDE_REGISTRY
+        )
 
     def _stage_asset(self, asset_path: str, typ_dir: Path) -> str | None:
         """Return a Typst root-relative asset path (starting with '/') under `typ_dir`.
@@ -1341,6 +1463,70 @@ class TypstPDFExporter:
             )
         return "\n".join(header_lines)
 
+    def _try_render_source_equation_crop(
+        self,
+        block: ContentBlock,
+        typ_dir: Path,
+        source_pdf_path: str | Path | None,
+    ) -> str | None:
+        """Attempt source-preserving 300-DPI crop staging for a failed/rejected equation block."""
+        if block.asset_path:
+            staged = self._stage_asset(block.asset_path, typ_dir)
+            if staged:
+                return staged
+
+        if not source_pdf_path or block.source_page is None:
+            return None
+        fmt = block.formatting or {}
+        bbox = fmt.get("bbox") or fmt.get("source_bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            return None
+        try:
+            coords = [float(c) for c in bbox]
+            page_num = int(block.source_page)
+        except (TypeError, ValueError):
+            return None
+        if page_num < 1 or coords[2] <= coords[0] or coords[3] <= coords[1]:
+            return None
+
+        src_pdf = Path(source_pdf_path)
+        if not src_pdf.is_file():
+            return None
+
+        try:
+            import pymupdf as fitz
+
+            with fitz.open(str(src_pdf)) as doc:
+                if page_num > len(doc):
+                    return None
+                crop_path, crop_w, crop_h = render_equation_crop(
+                    doc[page_num - 1],
+                    coords,
+                    typ_dir / "assets",
+                    f"fallback_{block.block_id}",
+                    dpi=300,
+                )
+            staged = self._stage_asset(crop_path, typ_dir)
+            if staged:
+                if block.formatting is None:
+                    block.formatting = {}
+                if not block.asset_path:
+                    block.asset_path = crop_path
+                block.formatting["width"] = crop_w
+                block.formatting["height"] = crop_h
+                block.formatting.setdefault("dpi", 300)
+                block.formatting.setdefault("source_page", page_num)
+                block.formatting.setdefault("source_bbox", [round(c, 2) for c in coords])
+                return staged
+        except Exception as exc:
+            logger.warning(
+                "Source equation crop fallback failed for block %s (p.%s): %s",
+                block.block_id,
+                block.source_page,
+                exc,
+            )
+        return None
+
     def _render_blocks_typst(
         self,
         blocks: list[ContentBlock],
@@ -1348,6 +1534,11 @@ class TypstPDFExporter:
         skip_cover_blocks: bool = False,
         failed_math_keys: set[str] | None = None,
         doc_id: str | None = None,
+        source_pdf_path: str | Path | None = None,
+        fallback_events: list[dict[str, Any]] | None = None,
+        source_sha256: str | None = None,
+        all_block_ids: list[str] | None = None,
+        override_decisions: list[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, int]]:
         """Render a list of ordered ContentBlocks into Typst body markup + stats."""
         body_parts: list[str] = []
@@ -1357,9 +1548,41 @@ class TypstPDFExporter:
             "equation_images_embedded": 0,
             "inline_math_images_embedded": 0,
             "untranslated_warnings": 0,
+            "math_native_verified": 0,
+            "math_native_unverified": 0,
+            "math_source_preserved": 0,
+            "math_raster_fallbacks": 0,
+            "math_reconstruction_failed": 0,
         }
 
-        v_imath, v_display, v_tables, v_markup, v_merged = _select_verified_overrides(doc_id)
+        resolved_overrides = self.override_registry.resolve_for_blocks(
+            blocks,
+            doc_id=doc_id,
+            source_sha256=source_sha256,
+            all_block_ids=all_block_ids,
+        )
+        for dec in resolved_overrides.decisions:
+            if override_decisions is not None:
+                override_decisions.append(dec.to_dict())
+            if dec.status == "accepted":
+                logger.info(
+                    "Accepted verified override %s for block %s (%s)",
+                    dec.override_id,
+                    dec.block_id,
+                    dec.reason,
+                )
+            elif dec.status == "rejected":
+                logger.warning(
+                    "Rejected verified override %s for block %s (%s)",
+                    dec.override_id,
+                    dec.block_id,
+                    dec.reason,
+                )
+        v_imath_by_block = resolved_overrides.inline_math_by_block
+        v_display = resolved_overrides.display_math
+        v_tables = resolved_overrides.table_blocks
+        v_markup = resolved_overrides.block_markup
+        v_merged = resolved_overrides.merged_into_table
 
         def stager(p: str) -> str | None:
             rel = self._stage_asset(p, typ_dir)
@@ -1373,6 +1596,7 @@ class TypstPDFExporter:
             btype = block.block_type
             blk_fmt = block.formatting or {}
             blk_imath = blk_fmt.get("inline_math") if isinstance(blk_fmt.get("inline_math"), list) else None
+            v_imath = v_imath_by_block.get(block.block_id, {})
 
             # Exclude running source headers/footers (Typst handles page headers/footers)
             if btype in ("header", "footer"):
@@ -1418,7 +1642,7 @@ class TypstPDFExporter:
                         single_line,
                     )
                     body_parts.append(
-                        f"{prefix} {_render_rich_text_typst(single_line, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath)}\n"
+                        f"{prefix} {_render_rich_text_typst(single_line, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page)}\n"
                     )
                     stats["blocks_rendered"] += 1
                 i += 1
@@ -1436,8 +1660,9 @@ class TypstPDFExporter:
                             stats["untranslated_warnings"] += 1
                         if cap_txt:
                             cap_imath = (cap_blk.formatting or {}).get("inline_math")
+                            cap_v_imath = v_imath_by_block.get(cap_blk.block_id, {})
                             cap_rendered = _render_rich_text_typst(
-                                cap_txt, inline_math=cap_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                                cap_txt, inline_math=cap_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=cap_v_imath, fallback_events=fallback_events, block_id=cap_blk.block_id, source_page=cap_blk.source_page
                             )
                             caption_arg = (
                                 ",\n  supplement: none,\n  numbering: none,"
@@ -1462,6 +1687,7 @@ class TypstPDFExporter:
                         f"#block(width: 100%, breakable: false, above: 0.9em, below: 0.9em)[#align(center)[$ {verified_math} $]]\n"
                     )
                     stats["blocks_rendered"] += 1
+                    stats["math_native_verified"] += 1
                     i += 1
                     continue
 
@@ -1477,11 +1703,27 @@ class TypstPDFExporter:
                         )
                         stats["blocks_rendered"] += 1
                         stats["equation_images_embedded"] += 1
+                        if blk_fmt.get("math_status") == MathStatus.RASTER_FALLBACK.value:
+                            stats["math_raster_fallbacks"] += 1
+                            if fallback_events is not None:
+                                fallback_events.append(
+                                    {
+                                        "block_id": block.block_id,
+                                        "source_page": block.source_page,
+                                        "scope": "display",
+                                        "math_status": MathStatus.RASTER_FALLBACK.value,
+                                        "math_fallback_reason": str(
+                                            blk_fmt.get("math_fallback_reason") or "native_typst_reconstruction_empty"
+                                        ),
+                                        "math_requires_verification": True,
+                                    }
+                                )
+                        else:
+                            stats["math_source_preserved"] += 1
                         i += 1
                         continue
 
                 math_typst = str(blk_fmt.get("math_typst") or "").strip()
-                disp_key = f"display:{block.block_id}"
                 if (
                     math_mode == "typst"
                     and math_typst
@@ -1491,19 +1733,100 @@ class TypstPDFExporter:
                         f"#block(width: 100%, breakable: false, above: 0.9em, below: 0.9em)[#align(center)[$ {wrap_burmese_in_typst_math(math_typst)} $]]\n"
                     )
                     stats["blocks_rendered"] += 1
+                    if blk_fmt.get("math_status") == MathStatus.NATIVE_VERIFIED.value:
+                        stats["math_native_verified"] += 1
+                    else:
+                        stats["math_native_unverified"] += 1
                     i += 1
                     continue
 
-                eq_text = (block.source_text or str(blk_fmt.get("math_latex") or "")).strip()
-                if eq_text:
+                if block.formatting is None:
+                    block.formatting = {}
+                blk_fmt = block.formatting
+                rejected_probe = bool(failed_math_keys and disp_key in failed_math_keys)
+                reason = (
+                    "typst_compile_rejected"
+                    if rejected_probe
+                    else str(blk_fmt.get("math_fallback_reason") or "native_typst_reconstruction_unavailable")
+                )
+                rel_crop = self._try_render_source_equation_crop(block, typ_dir, source_pdf_path)
+                if rel_crop:
+                    blk_fmt["math_mode"] = "image_fallback"
+                    set_math_status(
+                        blk_fmt,
+                        MathStatus.RASTER_FALLBACK,
+                        reason=reason,
+                        requires_verification=True,
+                    )
+                    if block.source_page is not None:
+                        blk_fmt.setdefault("source_page", block.source_page)
+                    width_expr = self._compute_image_width_expr(block, is_equation=True)
                     body_parts.append(
-                        "#block(width: 100%, breakable: false, fill: luma(248), stroke: (left: 2pt + luma(160)), "
-                        "inset: (x: 10pt, y: 7pt), radius: 2pt, above: 0.85em, below: 0.85em)["
-                        f'#text(font: ("{self.math_font}", "{self.mono_font}", "{self.body_font}"), size: 10pt)'
-                        f"[{escape_typst_content(eq_text)}]"
-                        "]\n"
+                        "#align(center)[#block(breakable: false, inset: (y: 4pt))["
+                        f'#image("{escape_typst_string(rel_crop)}", width: {width_expr})'
+                        "]]\n"
                     )
                     stats["blocks_rendered"] += 1
+                    stats["equation_images_embedded"] += 1
+                    stats["math_raster_fallbacks"] += 1
+                    if fallback_events is not None:
+                        fallback_events.append(
+                            {
+                                "block_id": block.block_id,
+                                "source_page": block.source_page,
+                                "scope": "display",
+                                "math_status": MathStatus.RASTER_FALLBACK.value,
+                                "math_fallback_reason": reason,
+                                "math_requires_verification": True,
+                            }
+                        )
+                    logger.warning(
+                        "Equation block %s (p.%s) fell back to source crop (%s)",
+                        block.block_id,
+                        block.source_page,
+                        reason,
+                    )
+                    i += 1
+                    continue
+
+                fail_reason = reason if ("unavailable" in reason or "crop" in reason) else f"{reason}; source_crop_unavailable"
+                set_math_status(
+                    blk_fmt,
+                    MathStatus.RECONSTRUCTION_FAILED,
+                    reason=fail_reason,
+                    requires_verification=True,
+                )
+                eq_text = (block.source_text or str(blk_fmt.get("math_latex") or "")).strip()
+                display_source = eq_text if eq_text else "[Source equation text unavailable]"
+                body_parts.append(
+                    '#block(width: 100%, breakable: false, fill: rgb("#fffbeb"), stroke: (left: 2.5pt + rgb("#b45309")), '
+                    "inset: (x: 10pt, y: 7pt), radius: 2pt, above: 0.85em, below: 0.85em)["
+                    "#set par(first-line-indent: 0pt, justify: false)\n"
+                    '#text(size: 7.8pt, weight: "bold", fill: rgb("#92400e"))[Math reconstruction failed — source preserved (verification required)]\n'
+                    "#v(2pt)\n"
+                    f'#text(font: ("{self.math_font}", "{self.mono_font}", "{self.body_font}"), size: 10pt)'
+                    f"[{escape_typst_content(display_source)}]"
+                    "]\n"
+                )
+                stats["blocks_rendered"] += 1
+                stats["math_reconstruction_failed"] += 1
+                if fallback_events is not None:
+                    fallback_events.append(
+                        {
+                            "block_id": block.block_id,
+                            "source_page": block.source_page,
+                            "scope": "display",
+                            "math_status": MathStatus.RECONSTRUCTION_FAILED.value,
+                            "math_fallback_reason": fail_reason,
+                            "math_requires_verification": True,
+                        }
+                    )
+                logger.warning(
+                    "Equation block %s (p.%s) marked reconstruction_failed (%s)",
+                    block.block_id,
+                    block.source_page,
+                    fail_reason,
+                )
                 i += 1
                 continue
 
@@ -1632,7 +1955,7 @@ class TypstPDFExporter:
                                     inner_expr = f"[#box($ {cm_expr} $)]"
                                 else:
                                     cell_rendered = _render_rich_text_typst(
-                                        cell, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                                        cell, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page
                                     )
                                     if has_header_row and r_idx == 0:
                                         hdr_rendered = re.sub(r"(?<![\[\\$#])([\u1000-\u109F]+)(?![\]])", r"#box[\1]", cell_rendered)
@@ -1669,7 +1992,7 @@ class TypstPDFExporter:
                     body_parts.append(
                         "#block(width: 100%, above: 1.35em, below: 1.2em, stroke: 0.5pt + luma(190), inset: 6pt)["
                         "#set par(first-line-indent: 0pt, justify: false)\n"
-                        + _render_rich_text_typst(txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath)
+                        + _render_rich_text_typst(txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page)
                         + "]\n"
                     )
                     stats["blocks_rendered"] += 1
@@ -1682,7 +2005,7 @@ class TypstPDFExporter:
                     stats["untranslated_warnings"] += 1
                 if txt:
                     cap_rendered = _render_rich_text_typst(
-                        txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                        txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page
                     )
                     body_parts.append(
                         "#block(width: 100%, above: 1.5em, below: 1.0em)["
@@ -1707,6 +2030,7 @@ class TypstPDFExporter:
                     numbering = runs[0]["numbering"]
                     combined_items: list[tuple[int, str]] = list(runs[0]["items"])
                     combined_imath: list[dict[str, Any]] = list(blk_imath or [])
+                    combined_v_imath: dict[str, str] = dict(v_imath)
                     stats["blocks_rendered"] += 1
                     j = i + 1
                     while j < len(blocks):
@@ -1732,6 +2056,7 @@ class TypstPDFExporter:
                             nxt_im = (nxt.formatting or {}).get("inline_math")
                             if isinstance(nxt_im, list):
                                 combined_imath.extend(nxt_im)
+                            combined_v_imath.update(v_imath_by_block.get(nxt.block_id, {}))
                             stats["blocks_rendered"] += 1
                             j += 1
                         else:
@@ -1742,7 +2067,8 @@ class TypstPDFExporter:
                             combined_items,
                             inline_math=combined_imath,
                             failed_math_keys=failed_math_keys,
-                            asset_stager=stager, verified_imath=v_imath,
+                            asset_stager=stager, verified_imath=combined_v_imath,
+                            fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page,
                         )
                     )
                     i = j
@@ -1757,6 +2083,7 @@ class TypstPDFExporter:
                     cb_marker = str(runs[0]["marker"])
                     combined_cb: list[str] = list(runs[0]["items"])
                     combined_imath: list[dict[str, Any]] = list(blk_imath or [])
+                    combined_v_imath: dict[str, str] = dict(v_imath)
                     stats["blocks_rendered"] += 1
                     j = i + 1
                     while j < len(blocks):
@@ -1782,12 +2109,13 @@ class TypstPDFExporter:
                             nxt_im = (nxt.formatting or {}).get("inline_math")
                             if isinstance(nxt_im, list):
                                 combined_imath.extend(nxt_im)
+                            combined_v_imath.update(v_imath_by_block.get(nxt.block_id, {}))
                             stats["blocks_rendered"] += 1
                             j += 1
                         else:
                             break
                     cb_items_typ = "\n".join(
-                        f"  [{_render_rich_text_typst(item, inline_math=combined_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath)}],"
+                        f"  [{_render_rich_text_typst(item, inline_math=combined_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=combined_v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page)}],"
                         for item in combined_cb
                     )
                     body_parts.append(
@@ -1806,12 +2134,13 @@ class TypstPDFExporter:
                                 inline_math=blk_imath,
                                 failed_math_keys=failed_math_keys,
                                 asset_stager=stager, verified_imath=v_imath,
+                                fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page,
                             )
                         )
                     elif run.get("marker") in ("☐", "☑", "✓"):
                         rm = str(run["marker"])
                         cb_items_typ = "\n".join(
-                            f"  [{_render_rich_text_typst(item, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath)}],"
+                            f"  [{_render_rich_text_typst(item, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page)}],"
                             for item in run["items"]
                         )
                         rendered_chunks.append(
@@ -1819,7 +2148,7 @@ class TypstPDFExporter:
                         )
                     else:
                         bullet_lines = [
-                            f"- {_render_rich_text_typst(item, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath)}"
+                            f"- {_render_rich_text_typst(item, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page)}"
                             for item in run["items"]
                         ]
                         rendered_chunks.append("\n".join(bullet_lines) + "\n")
@@ -1835,7 +2164,7 @@ class TypstPDFExporter:
                     stats["untranslated_warnings"] += 1
                 if txt:
                     fn_rendered = _render_rich_text_typst(
-                        txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                        txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page
                     )
                     body_parts.append(
                         "#block(width: 100%, stroke: (left: 1.5pt + luma(200)), inset: (left: 8pt, y: 2pt), above: 0.85em, below: 0.75em)["
@@ -1869,13 +2198,14 @@ class TypstPDFExporter:
                         stats["untranslated_warnings"] += 1
                     stats["blocks_rendered"] += 1
                     c_imath = (cb.formatting or {}).get("inline_math")
+                    c_v_imath = v_imath_by_block.get(cb.block_id, {})
                     if "\n" in ctxt:
                         head_part, body_part = ctxt.split("\n", 1)
                         head_typ = _render_rich_text_typst(
-                            head_part.strip(), inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                            head_part.strip(), inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
                         )
                         body_typ = _render_rich_text_typst(
-                            body_part.strip(), inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                            body_part.strip(), inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
                         )
                         inner_c = (
                             f'#text(font: ("{self.heading_font}", "DejaVu Sans"), size: 13.5pt, weight: "bold", fill: rgb("#2d5be3"))[{head_typ}]'
@@ -1884,7 +2214,7 @@ class TypstPDFExporter:
                         )
                     else:
                         inner_c = _render_rich_text_typst(
-                            ctxt, inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                            ctxt, inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
                         )
                     prefix = "" if in_grid else "#"
                     return (
@@ -1914,7 +2244,7 @@ class TypstPDFExporter:
                 stats["untranslated_warnings"] += 1
             if txt:
                 p_rendered = _render_rich_text_typst(
-                    txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath
+                    txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page
                 )
                 if blk_fmt.get("is_callout"):
                     body_parts.append(
@@ -2026,6 +2356,8 @@ class TypstPDFExporter:
         *,
         translation_notes: list[Any] | None = None,
         notes_mode: str = "appendix",
+        fallback_events: list[dict[str, Any]] | None = None,
+        override_decisions: list[dict[str, Any]] | None = None,
     ) -> tuple[str, dict[str, int]]:
         """Generate complete standalone Typst source document from DocumentIR."""
         mode_norm = (notes_mode or "appendix").strip().lower()
@@ -2098,6 +2430,11 @@ class TypstPDFExporter:
             skip_cover_blocks=True,
             failed_math_keys=failed_math_keys,
             doc_id=ir.doc_id,
+            source_pdf_path=ir.source_path,
+            fallback_events=fallback_events,
+            source_sha256=ir.source_sha256,
+            all_block_ids=[b.block_id for b in all_blocks],
+            override_decisions=override_decisions,
         )
         stats["translation_notes_rendered"] = notes_cnt
         if notes_typ:
@@ -2125,6 +2462,17 @@ class TypstPDFExporter:
                 f"CMD: {' '.join(cmd)}\n"
                 f"STDERR:\n{proc.stderr.strip()}\nSTDOUT:\n{proc.stdout.strip()}"
             )
+
+    @staticmethod
+    def _status_counts(st: dict[str, int]) -> dict[str, int]:
+        """Build math status counts dict from internal block rendering statistics."""
+        return {
+            "native_verified": int(st.get("math_native_verified", 0)),
+            "native_unverified": int(st.get("math_native_unverified", 0)),
+            "source_preserved": int(st.get("math_source_preserved", 0)),
+            "raster_fallback": int(st.get("math_raster_fallbacks", 0)),
+            "reconstruction_failed": int(st.get("math_reconstruction_failed", 0)),
+        }
 
     def export_pdf(
         self,
@@ -2161,6 +2509,8 @@ class TypstPDFExporter:
             stem = f"{ir.doc_id}_{chapter_id}"
             typ_path = temp_doc_dir / f"{stem}.typ"
             temp_pdf_path = temp_doc_dir / f"{stem}.pdf"
+            ch_fallback_events: list[dict[str, Any]] = []
+            ch_override_decisions: list[dict[str, Any]] = []
 
             typ_source, stats = self.render_typst_source(
                 ir,
@@ -2168,6 +2518,8 @@ class TypstPDFExporter:
                 chapter_id=chapter_id,
                 translation_notes=translation_notes,
                 notes_mode=mode_norm,
+                fallback_events=ch_fallback_events,
+                override_decisions=ch_override_decisions,
             )
             typ_path.write_text(typ_source, encoding="utf-8")
 
@@ -2178,6 +2530,8 @@ class TypstPDFExporter:
                 bad_keys = self._probe_invalid_typst_math(scoped_blocks, temp_doc_dir)
                 if not bad_keys:
                     raise
+                ch_fallback_events = []
+                ch_override_decisions = []
                 typ_source, stats = self.render_typst_source(
                     ir,
                     temp_doc_dir,
@@ -2185,6 +2539,8 @@ class TypstPDFExporter:
                     failed_math_keys=bad_keys,
                     translation_notes=translation_notes,
                     notes_mode=mode_norm,
+                    fallback_events=ch_fallback_events,
+                    override_decisions=ch_override_decisions,
                 )
                 typ_path.write_text(typ_source, encoding="utf-8")
                 self.compile_typst(typ_path=typ_path, pdf_path=temp_pdf_path, root_dir=temp_doc_dir)
@@ -2209,6 +2565,9 @@ class TypstPDFExporter:
                 mode="chapter",
                 chapter_pdfs=[],
                 translation_notes_rendered=int(stats.get("translation_notes_rendered", 0)),
+                math_fallback_events=ch_fallback_events,
+                math_status_counts=self._status_counts(stats),
+                override_decisions=ch_override_decisions,
             )
 
         # --- Full-Book Mode (streaming per-chapter Typst partials via #include) ---
@@ -2248,16 +2607,25 @@ class TypstPDFExporter:
 
         def _build_full_book_pass(
             failed_math_keys: set[str] | None,
-        ) -> tuple[Path, Path, dict[str, int], list[Path], list[dict[str, Any]], int]:
+        ) -> tuple[Path, Path, dict[str, int], list[Path], list[dict[str, Any]], int, list[dict[str, Any]], list[dict[str, Any]]]:
             total_stats = {
                 "blocks_rendered": 0,
                 "images_embedded": 0,
                 "equation_images_embedded": 0,
+                "inline_math_images_embedded": 0,
                 "untranslated_warnings": 0,
+                "math_native_verified": 0,
+                "math_native_unverified": 0,
+                "math_source_preserved": 0,
+                "math_raster_fallbacks": 0,
+                "math_reconstruction_failed": 0,
             }
             include_lines: list[str] = []
             partial_typ_paths: list[Path] = []
             chapter_pdfs: list[dict[str, Any]] = []
+            fallback_events: list[dict[str, Any]] = []
+            override_decisions: list[dict[str, Any]] = []
+            raw_block_ids = [b.block_id for b in raw_all_blocks]
             notes_rendered_total = 0
             rendered_note_ids: set[str] = set()
 
@@ -2280,9 +2648,14 @@ class TypstPDFExporter:
                     skip_cover_blocks=True,
                     failed_math_keys=failed_math_keys,
                     doc_id=ir.doc_id,
+                    source_pdf_path=ir.source_path,
+                    fallback_events=fallback_events,
+                    source_sha256=ir.source_sha256,
+                    all_block_ids=raw_block_ids,
+                    override_decisions=override_decisions,
                 )
                 for k in total_stats:
-                    total_stats[k] += ch_stats[k]
+                    total_stats[k] += ch_stats.get(k, 0)
 
                 is_cover_only_fm = (
                     (ch.chapter_id == "ch_000" or bool((ch.metadata or {}).get("is_frontmatter")))
@@ -2362,9 +2735,14 @@ class TypstPDFExporter:
                     skip_cover_blocks=True,
                     failed_math_keys=failed_math_keys,
                     doc_id=ir.doc_id,
+                    source_pdf_path=ir.source_path,
+                    fallback_events=fallback_events,
+                    source_sha256=ir.source_sha256,
+                    all_block_ids=raw_block_ids,
+                    override_decisions=override_decisions,
                 )
                 for k in total_stats:
-                    total_stats[k] += orphan_stats[k]
+                    total_stats[k] += orphan_stats.get(k, 0)
                 orphan_path = chapters_dir / "ch_orphan.typ"
                 orphan_path.write_text(orphan_body, encoding="utf-8")
                 partial_typ_paths.append(orphan_path)
@@ -2409,15 +2787,15 @@ class TypstPDFExporter:
             p_path = temp_doc_dir / f"{ir.doc_id}.pdf"
             t_path.write_text(book_preamble + "\n".join(include_lines) + "\n", encoding="utf-8")
             self.compile_typst(typ_path=t_path, pdf_path=p_path, root_dir=temp_doc_dir)
-            return t_path, p_path, total_stats, partial_typ_paths, chapter_pdfs, notes_rendered_total
+            return t_path, p_path, total_stats, partial_typ_paths, chapter_pdfs, notes_rendered_total, fallback_events, override_decisions
 
         try:
-            typ_path, temp_pdf_path, total_stats, partial_typ_paths, chapter_pdfs, notes_rendered_total = _build_full_book_pass(None)
+            typ_path, temp_pdf_path, total_stats, partial_typ_paths, chapter_pdfs, notes_rendered_total, book_fallback_events, book_override_decisions = _build_full_book_pass(None)
         except TypstCompileError:
             bad_keys = self._probe_invalid_typst_math(all_blocks, temp_doc_dir)
             if not bad_keys:
                 raise
-            typ_path, temp_pdf_path, total_stats, partial_typ_paths, chapter_pdfs, notes_rendered_total = _build_full_book_pass(bad_keys)
+            typ_path, temp_pdf_path, total_stats, partial_typ_paths, chapter_pdfs, notes_rendered_total, book_fallback_events, book_override_decisions = _build_full_book_pass(bad_keys)
 
         delivered_path, sha256 = deliver_pdf_atomically(
             temp_pdf=temp_pdf_path,
@@ -2442,4 +2820,7 @@ class TypstPDFExporter:
             mode="full-book",
             chapter_pdfs=chapter_pdfs,
             translation_notes_rendered=notes_rendered_total,
+            math_fallback_events=book_fallback_events,
+            math_status_counts=self._status_counts(total_stats),
+            override_decisions=book_override_decisions,
         )

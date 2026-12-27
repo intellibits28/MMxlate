@@ -8,6 +8,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping, Sequence
 
+from engine.ir import MATH_STATUSES, MathStatus, get_math_status, has_explicit_raster_fallback
 from engine.notes import NOTE_CATEGORIES_MVP
 
 # Block types that are legitimately non-translatable or verbatim-preserved
@@ -230,6 +231,7 @@ class CompletenessReport:
     numeric_math_mismatches: list[dict[str, Any]]
     errors: list[dict[str, Any]]
     warnings: list[dict[str, Any]]
+    math_status_summary: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -570,6 +572,12 @@ def check_completeness(doc: Any, *, chapter_id: str | None = None) -> Completene
     manual_review_map: dict[str, dict[str, Any]] = {}
     myanmar_unicode_blocks = 0
     zawgyi_contaminated_blocks = 0
+    math_status_counts: dict[str, int] = {
+        **{status_name: 0 for status_name in sorted(MATH_STATUSES)},
+        "unspecified": 0,
+    }
+    math_requires_verification_count = 0
+    math_fallback_events: list[dict[str, Any]] = []
 
     def _add_manual_review(
         bid: str,
@@ -918,20 +926,196 @@ def check_completeness(doc: Any, *, chapter_id: str | None = None) -> Completene
             getattr(doc, "source_format", "") == "pdf"
             and getattr(doc, "pdf_classification", "") == "digital"
         )
-        if is_digital_pdf and isinstance(formatting, dict):
-            math_mode_pre = formatting.get("math_mode")
-            if block_type == "equation" and math_mode_pre == "image_fallback" and not formatting.get("is_ocr"):
+        blk_math_status = get_math_status(formatting) if isinstance(formatting, dict) else None
+        if block_type == "equation":
+            math_status_counts[blk_math_status or "unspecified"] += 1
+            if isinstance(formatting, dict) and formatting.get("math_requires_verification") is True:
+                math_requires_verification_count += 1
+            if blk_math_status == MathStatus.RECONSTRUCTION_FAILED.value:
+                fail_reason = str(formatting.get("math_fallback_reason") or "math_reconstruction_failed")
+                math_fallback_events.append(
+                    {
+                        "block_id": block_id,
+                        "source_page": source_page,
+                        "scope": "display",
+                        "math_status": blk_math_status,
+                        "math_fallback_reason": fail_reason,
+                        "math_requires_verification": True,
+                    }
+                )
                 issues.append(
                     Issue(
-                        severity="error",
-                        code="cropped_equation_image_on_digital_pdf",
-                        message=f"Digital PDF equation block '{block_id}' fell back to cropped raster image.",
+                        severity="warning",
+                        code="math_reconstruction_failed",
+                        message=(
+                            f"Equation block '{block_id}' could not be natively reconstructed "
+                            f"({fail_reason}); raw source preserved for verification."
+                        ),
                         block_id=block_id,
                         source_page=source_page,
                         chapter_id=blk_chapter_id,
+                        details={
+                            "math_status": blk_math_status,
+                            "math_fallback_reason": fail_reason,
+                            "math_requires_verification": True,
+                        },
                     )
                 )
-            elif any(isinstance(im, dict) and im.get("use_image") for im in (formatting.get("inline_math") or [])):
+                _add_manual_review(block_id, source_page, block_type, blk_ocr_conf, fail_reason)
+                if not source_text.strip():
+                    issues.append(
+                        Issue(
+                            severity="error",
+                            code="empty_failed_equation",
+                            message=f"Equation block '{block_id}' is marked reconstruction_failed with empty source_text.",
+                            block_id=block_id,
+                            source_page=source_page,
+                            chapter_id=blk_chapter_id,
+                        )
+                    )
+
+        inline_math_items = (
+            [im for im in (formatting.get("inline_math") or []) if isinstance(im, dict)]
+            if isinstance(formatting, dict)
+            else []
+        )
+        unexplained_inline_crops: list[dict[str, Any]] = []
+        for im in inline_math_items:
+            im_status = get_math_status(im)
+            math_status_counts[im_status or "unspecified"] += 1
+            if im.get("math_requires_verification") is True:
+                math_requires_verification_count += 1
+            tok_label = str(im.get("token") or "<inline_math>")
+            if im_status == MathStatus.RECONSTRUCTION_FAILED.value:
+                im_reason = str(im.get("math_fallback_reason") or "inline_math_reconstruction_failed")
+                math_fallback_events.append(
+                    {
+                        "block_id": block_id,
+                        "source_page": source_page,
+                        "token": tok_label,
+                        "scope": "inline",
+                        "math_status": im_status,
+                        "math_fallback_reason": im_reason,
+                        "math_requires_verification": True,
+                    }
+                )
+                issues.append(
+                    Issue(
+                        severity="warning",
+                        code="inline_math_reconstruction_failed",
+                        message=(
+                            f"Inline math {tok_label} in block '{block_id}' failed reconstruction "
+                            f"({im_reason}); verification required."
+                        ),
+                        block_id=block_id,
+                        source_page=source_page,
+                        chapter_id=blk_chapter_id,
+                        details={
+                            "token": tok_label,
+                            "math_status": im_status,
+                            "math_fallback_reason": im_reason,
+                            "math_requires_verification": True,
+                        },
+                    )
+                )
+                _add_manual_review(block_id, source_page, block_type, blk_ocr_conf, im_reason)
+            elif im.get("use_image"):
+                if is_digital_pdf:
+                    if has_explicit_raster_fallback(im, source_page=source_page):
+                        im_reason = str(im.get("math_fallback_reason") or "inline_math_raster_crop_fallback")
+                        math_fallback_events.append(
+                            {
+                                "block_id": block_id,
+                                "source_page": source_page,
+                                "token": tok_label,
+                                "scope": "inline",
+                                "math_status": MathStatus.RASTER_FALLBACK.value,
+                                "math_fallback_reason": im_reason,
+                                "math_requires_verification": True,
+                            }
+                        )
+                        issues.append(
+                            Issue(
+                                severity="warning",
+                                code="explicit_inline_math_raster_fallback",
+                                message=(
+                                    f"Digital PDF block '{block_id}' inline math {tok_label} uses explicit "
+                                    f"source-preserving raster fallback ({im_reason})."
+                                ),
+                                block_id=block_id,
+                                source_page=source_page,
+                                chapter_id=blk_chapter_id,
+                                details={
+                                    "token": tok_label,
+                                    "math_status": MathStatus.RASTER_FALLBACK.value,
+                                    "math_fallback_reason": im_reason,
+                                    "math_requires_verification": True,
+                                },
+                            )
+                        )
+                        _add_manual_review(block_id, source_page, block_type, blk_ocr_conf, im_reason)
+                    else:
+                        unexplained_inline_crops.append(im)
+                elif im_status == MathStatus.RASTER_FALLBACK.value:
+                    im_reason = str(im.get("math_fallback_reason") or "inline_math_raster_crop_fallback")
+                    math_fallback_events.append(
+                        {
+                            "block_id": block_id,
+                            "source_page": source_page,
+                            "token": tok_label,
+                            "scope": "inline",
+                            "math_status": im_status,
+                            "math_fallback_reason": im_reason,
+                            "math_requires_verification": True,
+                        }
+                    )
+
+        if is_digital_pdf and isinstance(formatting, dict):
+            math_mode_pre = formatting.get("math_mode")
+            if block_type == "equation" and math_mode_pre == "image_fallback" and not formatting.get("is_ocr"):
+                if has_explicit_raster_fallback(formatting, source_page=source_page):
+                    fb_reason = str(formatting.get("math_fallback_reason") or "explicit_math_raster_fallback")
+                    math_fallback_events.append(
+                        {
+                            "block_id": block_id,
+                            "source_page": source_page,
+                            "scope": "display",
+                            "math_status": MathStatus.RASTER_FALLBACK.value,
+                            "math_fallback_reason": fb_reason,
+                            "math_requires_verification": True,
+                        }
+                    )
+                    issues.append(
+                        Issue(
+                            severity="warning",
+                            code="explicit_math_raster_fallback",
+                            message=(
+                                f"Digital PDF equation block '{block_id}' uses explicit source-preserving "
+                                f"raster fallback ({fb_reason}); verification required."
+                            ),
+                            block_id=block_id,
+                            source_page=source_page,
+                            chapter_id=blk_chapter_id,
+                            details={
+                                "math_status": MathStatus.RASTER_FALLBACK.value,
+                                "math_fallback_reason": fb_reason,
+                                "math_requires_verification": True,
+                            },
+                        )
+                    )
+                    _add_manual_review(block_id, source_page, block_type, blk_ocr_conf, fb_reason)
+                else:
+                    issues.append(
+                        Issue(
+                            severity="error",
+                            code="cropped_equation_image_on_digital_pdf",
+                            message=f"Digital PDF equation block '{block_id}' fell back to cropped raster image.",
+                            block_id=block_id,
+                            source_page=source_page,
+                            chapter_id=blk_chapter_id,
+                        )
+                    )
+            elif unexplained_inline_crops:
                 issues.append(
                     Issue(
                         severity="error",
@@ -942,6 +1126,22 @@ def check_completeness(doc: Any, *, chapter_id: str | None = None) -> Completene
                         chapter_id=blk_chapter_id,
                     )
                 )
+        elif (
+            block_type == "equation"
+            and isinstance(formatting, dict)
+            and blk_math_status == MathStatus.RASTER_FALLBACK.value
+        ):
+            fb_reason = str(formatting.get("math_fallback_reason") or "raster_fallback")
+            math_fallback_events.append(
+                {
+                    "block_id": block_id,
+                    "source_page": source_page,
+                    "scope": "display",
+                    "math_status": blk_math_status,
+                    "math_fallback_reason": fb_reason,
+                    "math_requires_verification": bool(formatting.get("math_requires_verification", True)),
+                }
+            )
 
         if t_status == "skipped":
             src_stripped = source_text.strip()
@@ -960,7 +1160,10 @@ def check_completeness(doc: Any, *, chapter_id: str | None = None) -> Completene
                                 chapter_id=blk_chapter_id,
                             )
                         )
-                    if formatting.get("math_fallback_reason"):
+                    if (
+                        formatting.get("math_fallback_reason")
+                        and blk_math_status != MathStatus.RECONSTRUCTION_FAILED.value
+                    ):
                         issues.append(
                             Issue(
                                 severity="warning",
@@ -1574,6 +1777,12 @@ def check_completeness(doc: Any, *, chapter_id: str | None = None) -> Completene
         numeric_math_mismatches=numeric_math_mismatches,
         errors=errors,
         warnings=warnings,
+        math_status_summary={
+            "counts": math_status_counts,
+            "requires_verification_count": math_requires_verification_count,
+            "fallback_events": math_fallback_events,
+            "semantic_verification_performed": False,
+        },
     )
 
 

@@ -144,10 +144,29 @@ class TestDoctorScript(unittest.TestCase):
         from scripts.doctor import run_diagnostics
 
         report = run_diagnostics()
-        for key in ("platform", "python", "paths", "packages", "tools", "fonts", "agents", "ready"):
+        for key in ("platform", "python", "paths", "packages", "tools", "fonts", "agents", "python_ready", "ready"):
             self.assertIn(key, report)
         self.assertTrue(report["paths"]["style_exists"])
         self.assertIn("openai_api_key_set", report["agents"])
+
+    def test_doctor_check_python_only_flag(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from scripts.doctor import main as doctor_main, run_diagnostics
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = doctor_main(["--check-python-only", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["python_ready"])
+
+        fake_fail = dict(run_diagnostics())
+        fake_fail["python_ready"] = False
+        with mock.patch("scripts.doctor.run_diagnostics", return_value=fake_fail):
+            with redirect_stdout(io.StringIO()):
+                rc_fail = doctor_main(["--check-python-only", "--json"])
+        self.assertEqual(rc_fail, 1)
 
 
 if __name__ == "__main__":

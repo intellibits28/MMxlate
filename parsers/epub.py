@@ -382,9 +382,10 @@ def mathml_to_typst_and_latex(math_elem: etree._Element) -> dict[str, Any]:
                 t_rows.append(", ".join(c[0] for c in cells))
                 l_rows.append(" & ".join(c[1] for c in cells))
                 p_rows.append(", ".join(c[2] for c in cells))
+            l_joined = " \\\\ ".join(l_rows)
             return (
                 f"mat({'; '.join(t_rows)})",
-                f"\\begin{{matrix}} {' \\\\ '.join(l_rows)} \\end{{matrix}}",
+                f"\\begin{{matrix}} {l_joined} \\end{{matrix}}",
                 f"[{'; '.join(p_rows)}]",
             )
 
