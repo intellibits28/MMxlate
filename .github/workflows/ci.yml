@@ -93,6 +93,23 @@ jobs:
           python -c "import os, pathlib; p = pathlib.Path(os.environ['RUNNER_TEMP']) / 'mmxlate-fonts'; open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8').write(f'MMXLATE_FONT_PATHS={p.resolve()}\n')"
           typst --version
 
+      - name: Install qpdf and Poppler PDF QA tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y qpdf poppler-utils
+          elif [ "${RUNNER_OS}" = "macOS" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install qpdf poppler
+          elif [ "${RUNNER_OS}" = "Windows" ]; then
+            choco install -y qpdf poppler --no-progress
+            python -c "import os, pathlib; roots = [pathlib.Path(r'C:\ProgramData\chocolatey'), pathlib.Path(r'C:\Program Files')]; bins = {str(p.parent) for r in roots if r.exists() for name in ('qpdf.exe', 'pdfinfo.exe', 'pdffonts.exe') for p in r.rglob(name)}; open(os.environ['GITHUB_PATH'], 'a', encoding='utf-8').write('\n'.join(sorted(bins)) + '\n') if bins else None"
+          fi
+          qpdf --version || true
+          pdfinfo -v || true
+          pdffonts -v || true
+
       - name: Install runtime dependencies and pytest
         run: |
           python -m pip install --upgrade pip

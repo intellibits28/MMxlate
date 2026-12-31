@@ -10,6 +10,7 @@ import time
 import tracemalloc
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from processors.math_ir import (
     AlignedEquationsNode,
@@ -391,6 +392,21 @@ class TestMathExtractionPoC(unittest.TestCase):
         self.assertEqual(totals["false_equation_splits"], 0)
         # Stage 4 fixture_05 single-line double '=' must stay explicitly reported as AMBIGUOUS
         self.assertEqual(totals["ambiguous_cases"], 1)
+
+        # Also verify the CI Typst-compiled fallback path (when workspace/reports/stage4_math_regression is absent)
+        if _HAS_TYPST:
+            orig_exists = Path.exists
+
+            def _no_stage4_dir(self_path: Path) -> bool:
+                if "stage4_math_regression" in str(self_path):
+                    return False
+                return orig_exists(self_path)
+
+            with mock.patch.object(Path, "exists", _no_stage4_dir):
+                fb_report = run_stage8_evaluation()
+            fb_totals = fb_report["totals"]
+            self.assertGreaterEqual(fb_totals["total_evaluated_expressions"], 20)
+            self.assertEqual(fb_totals["exact_structure_matches"], fb_totals["total_evaluated_expressions"])
 
     def test_09_isolation_from_production_and_math_ir(self) -> None:
         code = (
