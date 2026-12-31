@@ -2,10 +2,11 @@
 """Unified end-to-end orchestrator for Chapter Mode & Full-Book Mode translation.
 
 Flow:
-1. Inspect & stream-extract source PDF (preserving verified cache on re-extract)
+0. Run 6-slot Intent & HITL Dry-Run Gate (`engine/intake.py`, `.mmxlate/manifest.json`)
+1. Inspect & stream-extract source document (preserving verified cache on re-extract)
 2. Resolve target chapter(s) via SQLite StateStore (fail clearly on ambiguity)
 3. Translate sequentially via DocumentTranslator (reusing verified chapters with 0 model calls)
-4. Rebuild standalone Chapter PDF or unified Full-Book PDF (optional --emit-chapters)
+4. Rebuild standalone Chapter / Subset / Full-Book PDF, EPUB, or Typst source
 5. Validate via QA gate (marking verified chapters in SQLite) & deliver atomically
 6. Emit structured JSON / human-readable summary metrics
 """
@@ -24,13 +25,27 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from engine.context_manager import DEFAULT_STYLE_PATH
-from engine.intake import build_intake_plan, format_intake_prompt
-from engine.ir import StateStore, compute_sha256
+from engine.intake import (
+    EXIT_AWAITING_CONFIRMATION,
+    EXIT_SLOTS_INCOMPLETE,
+    build_intake_plan,
+    format_intake_prompt,
+    resolve_manifest_path,
+    save_manifest_run,
+    verify_plan_confirmation,
+)
+from engine.ir import DocumentIR, StateStore, compute_sha256
 from engine.notes import analyze_extraction_uncertainty, save_translation_notes_report
 from engine.translator import ChapterSelectionError, DocumentTranslator, TranslationConfig
 from exporters.epub_exporter import EPUBExporter
 from exporters.pdf_exporter import IncompleteTranslationError, TypstPDFExporter
-from parsers.base import get_parser, normalize_inspection_report, parse_page_range
+from parsers.base import (
+    SUPPORTED_EXTENSIONS,
+    get_parser,
+    normalize_inspection_report,
+    parse_page_range,
+)
+from qa.rendering import check_epub_rendering, check_rendering
 from scripts.validate_output import validate as run_qa_validate
 
 
@@ -50,7 +65,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Chapter selector (chapter_id, 1-based number, or chapter title/name).",
     )
-    parser.add_argument("--input", "-i", type=str, default=None, help="Path to source PDF.")
+    parser.add_argument(
+        "--scope",
+        type=str,
+        default=None,
+        help="Translation scope: 'all', single chapter selector, comma-separated list, or range (e.g. '1-3').",
+    )
+    parser.add_argument("--input", "-i", type=str, default=None, help="Path to source document (.pdf, .epub, .docx).")
     parser.add_argument(
         "--db",
         type=str,
@@ -63,7 +84,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         required=False,
         default=None,
-        help="Destination Burmese PDF path (NEVER overwrites source file; optional when --intake or --yes is used).",
+        help="Destination output path (.pdf, .epub, or .typ; NEVER overwrites source file).",
+    )
+    parser.add_argument(
+        "--output-format",
+        choices=("pdf", "epub", "typst"),
+        default=None,
+        help="Explicit output format (`pdf`, `epub`, or `typst`). Must match --output extension when both are given.",
     )
     parser.add_argument(
         "--workspace",
@@ -79,9 +106,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional 1-based page slice for extraction (e.g. '1-5').",
     )
     parser.add_argument(
+        "--pdf-mode",
+        choices=("text", "ocr", "auto"),
+        default=None,
+        help="PDF extraction mode: text (digital only -> --ocr off), ocr (force OCR), auto (default).",
+    )
+    parser.add_argument(
         "--ocr",
         choices=("auto", "force", "off"),
-        default="auto",
+        default=None,
         help="PDF OCR mode: auto (OCR scanned/mixed pages), force (OCR all pages), off (skip OCR on scanned pages).",
     )
     parser.add_argument(
@@ -101,6 +134,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=70.0,
         help="Minimum OCR confidence threshold before flagging manual review (default: 70.0).",
+    )
+    parser.add_argument(
+        "--collision",
+        choices=("resume", "skip", "overwrite"),
+        default=None,
+        help="Collision policy when output file or progress DB already exists (`resume`, `skip`, `overwrite`).",
     )
     parser.add_argument(
         "--adapter",
@@ -175,7 +214,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--compact-prompt",
         action="store_true",
-        help="Use compact core prompt (~350-450 tokens) instead of sending full STYLE.md every chunk.",
+        help="Use compact core prompt (~350-450 token) instead of sending full STYLE.md every chunk.",
     )
     parser.add_argument(
         "--no-dedupe",
@@ -185,12 +224,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--intake",
         action="store_true",
-        help="Inspect request & print grouped clarifying questions (output, tone/doc-type, chapter scope) without translating unless --yes is passed.",
+        help="Inspect request & print grouped 6-slot clarifying questions without translating unless confirmed.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run 6-slot validation, persist `.mmxlate/manifest.json` with plan_hash, and stop before extraction/translation.",
+    )
+    parser.add_argument(
+        "--confirm-plan",
+        type=str,
+        default=None,
+        help="HITL confirmation hash (prefix >=12 hex chars of plan_hash_full) authorizing execution of the dry-run plan.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=str,
+        default=None,
+        help="Optional manifest JSON path (defaults to `<repo_or_workspace>/.mmxlate/manifest.json`).",
     )
     parser.add_argument(
         "--yes",
         action="store_true",
-        help="Auto-confirm proposed safe defaults (including default output path) without blocking on intake prompt.",
+        help="Auto-confirm proposed safe defaults (including default output path when slots are unambiguous).",
     )
     parser.add_argument(
         "--glossary",
@@ -250,7 +306,78 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _merge_translation_dicts(dicts: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(dicts) == 1:
+        return dicts[0]
+    merged = dict(dicts[-1])
+    merged["chapters_requested"] = []
+    merged["chapters_reused"] = []
+    merged["changed_terms"] = []
+    merged["affected_chapters"] = []
+    merged["warnings"] = []
+    merged["chapter_statuses"] = {}
+    sum_keys = (
+        "total_blocks_in_scope",
+        "cache_hit_blocks",
+        "deduped_blocks",
+        "invalidated_blocks",
+        "style_invalidated",
+        "glossary_invalidated",
+        "config_invalidated",
+        "newly_translated",
+        "skipped_blocks",
+        "failed_blocks",
+        "needs_review_blocks",
+        "ocr_blocks_translated",
+        "manual_review_blocks",
+        "chunks_planned",
+        "chunks_processed",
+        "chunks_failed",
+        "model_calls",
+        "retries_performed",
+    )
+    for k in sum_keys:
+        merged[k] = sum(int(d.get(k, 0) or 0) for d in dicts)
+    merged["interrupted"] = any(bool(d.get("interrupted", False)) for d in dicts)
+    for d in dicts:
+        for list_k in ("chapters_requested", "chapters_reused", "changed_terms", "affected_chapters", "warnings"):
+            for item in d.get(list_k) or []:
+                if item not in merged[list_k]:
+                    merged[list_k].append(item)
+        merged["chapter_statuses"].update(d.get("chapter_statuses") or {})
+    return merged
+
+
+def _build_scoped_ir(ir: DocumentIR, chapter_ids: list[str]) -> DocumentIR:
+    allowed = set(chapter_ids)
+    return DocumentIR(
+        doc_id=ir.doc_id,
+        source_path=ir.source_path,
+        source_sha256=ir.source_sha256,
+        source_format=ir.source_format,
+        pdf_classification=ir.pdf_classification,
+        title=ir.title,
+        translated_title=ir.translated_title,
+        page_count=ir.page_count,
+        chapters=[c for c in ir.chapters if c.chapter_id in allowed],
+        blocks=[b for b in ir.blocks if b.chapter_id in allowed],
+        metadata=dict(ir.metadata or {}),
+    )
+
+
+def _configure_utf8_stdio() -> None:
+    """Ensure stdout/stderr emit UTF-8 cleanly even under Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -258,94 +385,237 @@ def main(argv: list[str] | None = None) -> int:
         stream=sys.stderr,
     )
 
-    mode = args.mode or ("chapter" if args.chapter else "full-book")
-    if mode == "chapter" and not args.chapter and not (args.intake and not args.yes):
-        print("ERROR: --mode chapter requires --chapter <selector>", file=sys.stderr)
-        return 2
-    if not args.input and not args.db:
-        print("ERROR: Provide --input <source.pdf> and/or --db <progress.db>", file=sys.stderr)
-        return 2
-
     workspace = Path(args.workspace).expanduser().resolve()
     reports_dir = workspace / "reports"
-    reports_dir.mkdir(parents=True, exist_ok=True)
     style_path = Path(args.style).expanduser().resolve()
     glossary_path = Path(args.glossary).expanduser().resolve()
     override_glossary_path = (
         Path(args.override_glossary).expanduser().resolve() if args.override_glossary else None
+    )
+    manifest_path = resolve_manifest_path(
+        workspace=workspace,
+        manifest_path=args.manifest,
+        repo_root=REPO_ROOT,
     )
 
     explicit_reg_for_intake = (
         args.register if args.register != "Clear, informative, natural Burmese" else None
     )
 
-    # Pre-flight Interactive Intake (--intake without --yes): 0 extraction writes, 0 model calls
-    if args.intake and not args.yes:
-        if args.input:
-            doc_parser = get_parser(args.input)
-            insp_report = normalize_inspection_report(doc_parser.inspect(args.input))
-            intake_plan = build_intake_plan(
-                source_path=args.input,
-                inspection_report=insp_report,
-                output_path=args.output,
-                mode=args.mode,
-                chapter=args.chapter,
-                explicit_tone=args.tone,
-                explicit_register=explicit_reg_for_intake,
-                explicit_doc_type=args.doc_type,
-                mixed_register=args.mixed_register,
-                notes_mode=args.notes_mode,
-            )
-        else:
-            db_preview = Path(args.db).expanduser().resolve()
-            if not db_preview.exists():
-                print(f"ERROR: SQLite progress DB not found: {db_preview}", file=sys.stderr)
-                return 1
-            with StateStore(db_preview) as store:
+    # Step 0: Read-only inspection + 6-slot Intent & HITL Dry-Run Gate (0 extraction writes, 0 model calls)
+    insp_report: dict[str, Any] | None = None
+    ir_preview: DocumentIR | None = None
+    ch_res_preview: dict[str, Any] | None = None
+
+    if args.input:
+        src_probe = Path(args.input).expanduser()
+        if src_probe.exists() and src_probe.is_file() and src_probe.suffix.lower() in SUPPORTED_EXTENSIONS:
+            try:
+                doc_parser = get_parser(args.input)
+                insp_report = normalize_inspection_report(doc_parser.inspect(args.input))
+            except Exception:
+                insp_report = None
+    elif args.db:
+        db_probe = Path(args.db).expanduser().resolve()
+        if db_probe.exists() and db_probe.is_file():
+            with StateStore(db_probe) as store:
                 ir_preview = store.load_document()
-                ch_res = store.resolve_chapter_selector(args.chapter) if args.chapter else None
-            intake_plan = build_intake_plan(
-                source_path=ir_preview.source_path,
-                ir=ir_preview,
-                output_path=args.output,
-                mode=args.mode,
-                chapter=args.chapter,
-                chapter_resolution=ch_res,
-                explicit_tone=args.tone,
-                explicit_register=explicit_reg_for_intake,
-                explicit_doc_type=args.doc_type,
-                mixed_register=args.mixed_register,
-                notes_mode=args.notes_mode,
-            )
+                if args.chapter and not args.scope and not args.pages:
+                    ch_res_preview = store.resolve_chapter_selector(args.chapter)
+
+    output_candidate = args.output
+    if args.yes and not output_candidate and args.adapter != "batch-export":
+        prelim_plan = build_intake_plan(
+            source_path=args.input or (ir_preview.source_path if ir_preview else None),
+            inspection_report=insp_report,
+            ir=ir_preview,
+            output_path=None,
+            output_format=args.output_format,
+            mode=args.mode,
+            chapter=args.chapter,
+            chapter_resolution=ch_res_preview,
+            explicit_tone=args.tone,
+            explicit_register=explicit_reg_for_intake,
+            explicit_doc_type=args.doc_type,
+            mixed_register=args.mixed_register,
+            notes_mode=args.notes_mode,
+            pdf_mode=args.pdf_mode,
+            ocr_mode=args.ocr,
+            scope=args.scope,
+            pages=args.pages,
+            collision=args.collision,
+            glossary_path=args.glossary,
+            override_glossary_path=args.override_glossary,
+            workspace_dir=workspace,
+            db_path=args.db,
+            doc_id=args.doc_id,
+            adapter=args.adapter,
+            require_output=True,
+        )
+        output_candidate = (prelim_plan.get("proposed_defaults") or {}).get("output_path")
+
+    intake_plan = build_intake_plan(
+        source_path=args.input,
+        inspection_report=insp_report,
+        ir=ir_preview,
+        output_path=output_candidate,
+        output_format=args.output_format,
+        mode=args.mode,
+        chapter=args.chapter,
+        chapter_resolution=ch_res_preview,
+        explicit_tone=args.tone,
+        explicit_register=explicit_reg_for_intake,
+        explicit_doc_type=args.doc_type,
+        mixed_register=args.mixed_register,
+        notes_mode=args.notes_mode,
+        pdf_mode=args.pdf_mode,
+        ocr_mode=args.ocr,
+        scope=args.scope,
+        pages=args.pages,
+        collision=args.collision,
+        glossary_path=args.glossary,
+        override_glossary_path=args.override_glossary,
+        workspace_dir=workspace,
+        db_path=args.db,
+        doc_id=args.doc_id,
+        adapter=args.adapter,
+        require_output=(args.adapter != "batch-export"),
+    )
+
+    saved_manifest, run_id = save_manifest_run(
+        manifest_path,
+        plan=intake_plan,
+        status=intake_plan["gate_status"],
+        db_path=intake_plan.get("db_path"),
+        doc_id=intake_plan.get("doc_id"),
+    )
+
+    if not intake_plan["slots_ready"]:
+        payload = {
+            **intake_plan,
+            "status": "slots_incomplete",
+            "manifest_path": str(saved_manifest),
+            "run_id": run_id,
+        }
         if args.json:
-            print(json.dumps(intake_plan, indent=2, ensure_ascii=False))
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(format_intake_prompt(intake_plan), file=sys.stderr)
+            print(f"Manifest saved: {saved_manifest}", file=sys.stderr)
+        return EXIT_SLOTS_INCOMPLETE
+
+    if args.dry_run or (args.intake and not args.yes and not args.confirm_plan):
+        payload = {
+            **intake_plan,
+            "status": "dry_run_awaiting_confirmation",
+            "manifest_path": str(saved_manifest),
+            "run_id": run_id,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(format_intake_prompt(intake_plan))
+            print(f"Manifest saved: {saved_manifest}")
+        return EXIT_AWAITING_CONFIRMATION
+
+    auth = verify_plan_confirmation(
+        intake_plan,
+        confirm_plan=args.confirm_plan,
+        auto_confirm=args.yes,
+    )
+    if not auth["authorized"]:
+        save_manifest_run(
+            saved_manifest,
+            plan=intake_plan,
+            status=auth["reason"],
+            run_id=run_id,
+            db_path=intake_plan.get("db_path"),
+            doc_id=intake_plan.get("doc_id"),
+        )
+        payload = {
+            **intake_plan,
+            "status": auth["reason"],
+            "confirmation": auth,
+            "manifest_path": str(saved_manifest),
+            "run_id": run_id,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(format_intake_prompt(intake_plan), file=sys.stderr)
+            if auth["reason"] == "plan_hash_mismatch":
+                print(
+                    f"ERROR: --confirm-plan {args.confirm_plan!r} does not match plan hash {intake_plan['plan_hash']}.",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"Awaiting HITL confirmation. Re-run with --confirm-plan {intake_plan['plan_hash']} (or --yes).",
+                    file=sys.stderr,
+                )
+            print(f"Manifest saved: {saved_manifest}", file=sys.stderr)
+        return int(auth["exit_code"])
+
+    save_manifest_run(
+        saved_manifest,
+        plan=intake_plan,
+        status="confirmed",
+        run_id=run_id,
+        db_path=intake_plan.get("db_path"),
+        doc_id=intake_plan.get("doc_id"),
+        confirmed=True,
+        confirmed_by=auth["confirmed_by"],
+    )
+
+    slots = intake_plan["slots"]
+    effective_output_path: str | None = slots["output_path"].get("output_path")
+    effective_output_format: str = str(slots["output_path"].get("output_format") or "pdf")
+    effective_ocr_mode: str = str(slots["pdf_mode"].get("parser_ocr_mode") or "auto")
+    effective_collision: str = str(slots["collision"].get("value") or "resume")
+    matched_chapter_ids: list[str] = list(slots["scope"].get("chapter_ids") or [])
+    scope_effective_mode = str(slots["scope"].get("effective_mode") or "")
+    mode = "chapter" if scope_effective_mode == "chapter" else "full-book"
+
+    # Respect `skip` policy cleanly before any extraction or translation writes when output exists
+    if (
+        effective_collision == "skip"
+        and effective_output_path
+        and Path(effective_output_path).exists()
+        and args.adapter != "batch-export"
+    ):
+        existing_sha = compute_sha256(Path(effective_output_path))
+        save_manifest_run(
+            saved_manifest,
+            plan=intake_plan,
+            status="skipped",
+            run_id=run_id,
+            db_path=intake_plan.get("db_path"),
+            doc_id=intake_plan.get("doc_id"),
+            confirmed=True,
+            confirmed_by=auth["confirmed_by"],
+            output_sha256=existing_sha,
+        )
+        skip_payload = {
+            "status": "skipped_existing_output",
+            "mode": mode,
+            "doc_id": intake_plan.get("doc_id"),
+            "db_path": intake_plan.get("db_path"),
+            "output_path": effective_output_path,
+            "output_format": effective_output_format,
+            "output_sha256": existing_sha,
+            "collision": effective_collision,
+            "delivery_action": "skipped",
+            "plan_hash": intake_plan.get("plan_hash"),
+            "manifest_path": str(saved_manifest),
+            "run_id": run_id,
+        }
+        if args.json:
+            print(json.dumps(skip_payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Skipped existing output ({effective_collision}): {effective_output_path}")
         return 0
 
-    output_path_str: str | None = args.output
-    if not output_path_str and args.adapter != "batch-export":
-        if args.yes:
-            src_hint = args.input or args.db
-            default_plan = build_intake_plan(
-                source_path=str(src_hint),
-                output_path=None,
-                mode=args.mode,
-                chapter=args.chapter,
-                explicit_tone=args.tone,
-                explicit_register=explicit_reg_for_intake,
-                explicit_doc_type=args.doc_type,
-                mixed_register=args.mixed_register,
-                notes_mode=args.notes_mode,
-            )
-            output_path_str = default_plan["proposed_defaults"]["output_path"]
-        else:
-            print(
-                "ERROR: --output <dest.pdf> is required (or pass --intake to review defaults, or --yes to auto-select safe default output path).",
-                file=sys.stderr,
-            )
-            return 2
-
+    reports_dir.mkdir(parents=True, exist_ok=True)
     upsert_info: dict[str, Any] = {}
     chapter_detection: dict[str, Any] = {}
     ocr_summary: dict[str, Any] | None = None
@@ -362,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
                 workspace_dir=workspace,
                 pages=selected_pages,
                 doc_id=args.doc_id,
-                ocr_mode=args.ocr,
+                ocr_mode=effective_ocr_mode,
                 ocr_lang=args.ocr_lang,
                 ocr_dpi=args.ocr_dpi,
                 ocr_min_conf=args.ocr_min_conf,
@@ -419,12 +689,20 @@ def main(argv: list[str] | None = None) -> int:
             loaded_meta = store.load_document().metadata or {}
             ocr_summary = loaded_meta.get("ocr_summary")
 
-    # Step 2: Resolve chapter selector early so ambiguous/missing selectors fail before any model call
+    # Step 2: Resolve chapter selector(s) in SQLite StateStore
     resolved_chapter_id: str | None = None
     with StateStore(db_path) as store:
         all_chapters = store.get_chapters()
         chapters_total = len(all_chapters)
-        if mode == "chapter":
+        known_ids = {c.chapter_id for c in all_chapters}
+        if matched_chapter_ids:
+            missing_ids = [cid for cid in matched_chapter_ids if cid not in known_ids]
+            if missing_ids:
+                print(f"ERROR: Resolved chapter IDs missing in DB: {missing_ids}", file=sys.stderr)
+                return EXIT_SLOTS_INCOMPLETE
+            if len(matched_chapter_ids) == 1:
+                resolved_chapter_id = matched_chapter_ids[0]
+        elif mode == "chapter":
             res = store.resolve_chapter_selector(args.chapter)
             if res["status"] != "matched":
                 payload = {
@@ -439,49 +717,75 @@ def main(argv: list[str] | None = None) -> int:
                         f"ERROR: Could not resolve chapter {args.chapter!r} ({res['status']}).",
                         file=sys.stderr,
                     )
-                    if res.get("reason"):
-                        print(f"Reason: {res['reason']}", file=sys.stderr)
-                    for cand in res.get("candidates") or res.get("available") or []:
-                        print(
-                            f"  - {cand.get('chapter_id')}: {cand.get('title')} "
-                            f"(pp. {cand.get('start_page')}-{cand.get('end_page')})",
-                            file=sys.stderr,
-                        )
-                return 2
+                return EXIT_SLOTS_INCOMPLETE
             resolved_chapter_id = res["chapter"].chapter_id
+            matched_chapter_ids = [resolved_chapter_id]
+
+    is_subset_chapters = 1 < len(matched_chapter_ids) < chapters_total
+    effective_force = bool(args.force or effective_collision == "overwrite")
 
     # Step 3: Sequential chapter-by-chapter translation (with cache reuse + selective invalidation)
-    t_config = TranslationConfig(
-        db_path=db_path,
-        style_path=style_path,
-        glossary_path=glossary_path,
-        override_glossary_path=override_glossary_path,
-        reports_dir=reports_dir,
-        mode=mode,
-        adapter_name=args.adapter,
-        cli_cmd=args.cli_cmd,
-        model=args.model,
-        effort=args.effort,
-        chapter_id=resolved_chapter_id if mode == "chapter" else None,
-        force=args.force,
-        retry_failed=args.retry_failed,
-        max_chunks=args.max_chunks,
-        register=args.register,
-        tone=args.tone,
-        doc_type=args.doc_type,
-        mixed_register=args.mixed_register,
-        compact_prompt=args.compact_prompt,
-        notes_overrides_path=(
-            Path(args.notes_overrides).expanduser().resolve() if args.notes_overrides else None
-        ),
-        deduplicate_blocks=not args.no_dedupe,
-        batch_file=Path(args.batch_file).expanduser().resolve() if args.batch_file else None,
-        timeout_seconds=args.timeout,
-    )
+    def _run_translator(chapter_id_arg: str | None, run_mode: str, batch_path: Path | None) -> dict[str, Any]:
+        t_cfg = TranslationConfig(
+            db_path=db_path,
+            style_path=style_path,
+            glossary_path=glossary_path,
+            override_glossary_path=override_glossary_path,
+            reports_dir=reports_dir,
+            mode=run_mode,
+            adapter_name=args.adapter,
+            cli_cmd=args.cli_cmd,
+            model=args.model,
+            effort=args.effort,
+            chapter_id=chapter_id_arg,
+            force=effective_force,
+            retry_failed=args.retry_failed,
+            max_chunks=args.max_chunks,
+            register=args.register,
+            tone=args.tone,
+            doc_type=args.doc_type,
+            mixed_register=args.mixed_register,
+            compact_prompt=args.compact_prompt,
+            notes_overrides_path=(
+                Path(args.notes_overrides).expanduser().resolve() if args.notes_overrides else None
+            ),
+            deduplicate_blocks=not args.no_dedupe,
+            batch_file=batch_path,
+            timeout_seconds=args.timeout,
+        )
+        return DocumentTranslator(t_cfg).run().to_dict()
 
     try:
-        translator = DocumentTranslator(t_config)
-        t_summary = translator.run()
+        base_batch_file = Path(args.batch_file).expanduser().resolve() if args.batch_file else None
+        if is_subset_chapters:
+            if args.adapter == "batch-export":
+                per_ch_dicts: list[dict[str, Any]] = []
+                combined_chunks: list[Any] = []
+                merged_payload: dict[str, Any] = {}
+                for cid in matched_chapter_ids:
+                    sub_batch = reports_dir / f"{intake_plan.get('doc_id') or 'doc'}_{cid}_prompts.json"
+                    d = _run_translator(cid, "chapter", sub_batch)
+                    per_ch_dicts.append(d)
+                    exp_p = Path(d["batch_export_path"])
+                    exp_data = json.loads(exp_p.read_text(encoding="utf-8"))
+                    if not merged_payload:
+                        merged_payload = dict(exp_data)
+                    combined_chunks.extend(exp_data.get("chunks") or [])
+                merged_payload["chunks"] = combined_chunks
+                merged_payload["chunk_count"] = len(combined_chunks)
+                target_batch = base_batch_file or (reports_dir / f"{per_ch_dicts[0]['doc_id']}_prompts.json")
+                target_batch.parent.mkdir(parents=True, exist_ok=True)
+                target_batch.write_text(json.dumps(merged_payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                t_dict = _merge_translation_dicts(per_ch_dicts)
+                t_dict["batch_export_path"] = str(target_batch)
+            else:
+                t_dict = _merge_translation_dicts(
+                    [_run_translator(cid, "chapter", base_batch_file) for cid in matched_chapter_ids]
+                )
+        elif resolved_chapter_id:
+            t_dict = _run_translator(resolved_chapter_id, "chapter", base_batch_file)
+        else:
+            t_dict = _run_translator(None, "full-book", base_batch_file)
     except ChapterSelectionError as exc:
         payload = {
             "status": "chapter_selection_error",
@@ -492,21 +796,31 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        return EXIT_SLOTS_INCOMPLETE
 
-    t_dict = t_summary.to_dict()
     total_invalidated = int(t_dict.get("invalidated_blocks", 0)) + int(
         upsert_info.get("invalidated_blocks", 0)
     )
+    resolved_doc_id = str(t_dict.get("doc_id") or intake_plan.get("doc_id") or "")
 
-    # For batch-export, stop after exporting prompts (no PDF rebuild yet)
+    # For batch-export, stop after exporting prompts (no output rebuild yet)
     if args.adapter == "batch-export":
+        save_manifest_run(
+            saved_manifest,
+            plan=intake_plan,
+            status="batch_exported",
+            run_id=run_id,
+            db_path=db_path,
+            doc_id=resolved_doc_id,
+            confirmed=True,
+            confirmed_by=auth["confirmed_by"],
+        )
         result_payload = {
             "status": "batch_exported",
             "mode": mode,
-            "doc_id": t_summary.doc_id,
+            "doc_id": resolved_doc_id,
             "db_path": str(db_path),
-            "batch_export_path": t_summary.batch_export_path,
+            "batch_export_path": t_dict.get("batch_export_path"),
             "chapters_total": chapters_total,
             "chapters_reused": t_dict.get("chapters_reused", []),
             "cache_hit_blocks": t_dict.get("cache_hit_blocks", 0),
@@ -515,35 +829,66 @@ def main(argv: list[str] | None = None) -> int:
             "source_sha256": source_sha256,
             "ocr_summary": ocr_summary,
             "translation": t_dict,
+            "plan_hash": intake_plan.get("plan_hash"),
+            "manifest_path": str(saved_manifest),
+            "run_id": run_id,
         }
         if args.json:
             print(json.dumps(result_payload, indent=2, ensure_ascii=False))
         else:
-            print(f"Batch prompts exported to: {t_summary.batch_export_path}")
+            print(f"Batch prompts exported to: {t_dict.get('batch_export_path')}")
         return 0
 
-    assert output_path_str is not None
-    is_epub_output = Path(output_path_str).suffix.lower() == ".epub"
+    assert effective_output_path is not None
 
-    # If interrupted or failed and --allow-partial was not requested, report cleanly without building an incomplete output
+    # Load IR & check completeness before rebuilding output
     with StateStore(db_path) as store:
         ir = store.load_document()
-        active_notes = (
-            store.get_translation_notes(
-                chapter_id=resolved_chapter_id if mode == "chapter" else None,
-                include_dismissed=False,
+        if is_subset_chapters:
+            export_ir = _build_scoped_ir(ir, matched_chapter_ids)
+            export_chapter_id: str | None = None
+            active_notes = (
+                [
+                    n
+                    for n in store.get_translation_notes(include_dismissed=False)
+                    if n.get("chapter_id") in set(matched_chapter_ids)
+                ]
+                if args.notes_mode != "none"
+                else []
             )
-            if args.notes_mode != "none"
-            else []
+        else:
+            export_ir = ir
+            export_chapter_id = resolved_chapter_id if mode == "chapter" else None
+            active_notes = (
+                store.get_translation_notes(
+                    chapter_id=export_chapter_id,
+                    include_dismissed=False,
+                )
+                if args.notes_mode != "none"
+                else []
+            )
+
+        exporter: Any = (
+            EPUBExporter()
+            if effective_output_format == "epub"
+            else TypstPDFExporter(first_line_indent=args.first_line_indent)
         )
-        exporter: Any = EPUBExporter() if is_epub_output else TypstPDFExporter(first_line_indent=args.first_line_indent)
-        comp_check = exporter._check_completeness(
-            ir, chapter_id=resolved_chapter_id if mode == "chapter" else None
-        )
+        comp_check = exporter._check_completeness(export_ir, chapter_id=export_chapter_id)
 
     if (not comp_check["is_complete"]) and (not args.allow_partial):
+        final_status = "interrupted" if t_dict.get("interrupted") else "incomplete"
+        save_manifest_run(
+            saved_manifest,
+            plan=intake_plan,
+            status=final_status,
+            run_id=run_id,
+            db_path=db_path,
+            doc_id=ir.doc_id,
+            confirmed=True,
+            confirmed_by=auth["confirmed_by"],
+        )
         result_payload = {
-            "status": "interrupted" if t_dict.get("interrupted") else "incomplete",
+            "status": final_status,
             "mode": mode,
             "doc_id": ir.doc_id,
             "db_path": str(db_path),
@@ -567,51 +912,72 @@ def main(argv: list[str] | None = None) -> int:
             "upsert": upsert_info,
             "ocr_summary": ocr_summary,
             "translation": t_dict,
+            "plan_hash": intake_plan.get("plan_hash"),
+            "manifest_path": str(saved_manifest),
+            "run_id": run_id,
         }
         if args.json:
             print(json.dumps(result_payload, indent=2, ensure_ascii=False))
         else:
             print(
                 f"Translation paused/incomplete ({comp_check['incomplete_blocks']} unfinished block(s)); "
-                "PDF rebuild skipped. Re-run to resume (or pass --retry-failed / --allow-partial).",
+                "output rebuild skipped. Re-run to resume (or pass --retry-failed / --allow-partial).",
                 file=sys.stderr,
             )
         return 0 if t_dict.get("interrupted") and t_dict.get("failed_blocks", 0) == 0 else 1
 
-    # Step 4: Rebuild Chapter or Full-Book output (EPUB 3 or Typst PDF) + atomic delivery
+    # Step 4: Rebuild output (EPUB 3, Typst source, or Typst PDF) + atomic collision-checked delivery
     try:
-        if is_epub_output:
+        if effective_output_format == "epub":
             export_res = exporter.export_epub(
-                ir=ir,
-                output_path=output_path_str,
+                ir=export_ir,
+                output_path=effective_output_path,
                 workspace_dir=workspace,
-                chapter_id=resolved_chapter_id if mode == "chapter" else None,
+                chapter_id=export_chapter_id,
                 allow_partial=args.allow_partial,
                 translation_notes=active_notes,
                 notes_mode=args.notes_mode,
+                collision=effective_collision,
             )
             chapter_outputs: list[dict[str, Any]] = []
+        elif effective_output_format == "typst":
+            export_res = exporter.export_typst(
+                ir=export_ir,
+                output_path=effective_output_path,
+                workspace_dir=workspace,
+                chapter_id=export_chapter_id,
+                allow_partial=args.allow_partial,
+                translation_notes=active_notes,
+                notes_mode=args.notes_mode,
+                collision=effective_collision,
+            )
+            chapter_outputs = []
         else:
             export_res = exporter.export_pdf(
-                ir=ir,
-                output_path=output_path_str,
+                ir=export_ir,
+                output_path=effective_output_path,
                 workspace_dir=workspace,
-                chapter_id=resolved_chapter_id if mode == "chapter" else None,
+                chapter_id=export_chapter_id,
                 keep_typ=args.keep_typ,
                 allow_partial=args.allow_partial,
                 emit_chapters=(args.emit_chapters and mode == "full-book"),
                 translation_notes=active_notes,
                 notes_mode=args.notes_mode,
+                collision=effective_collision,
             )
             chapter_outputs = export_res.chapter_pdfs
     except IncompleteTranslationError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 3
 
-    scope = resolved_chapter_id if mode == "chapter" and resolved_chapter_id else "full_document"
+    scope_label = (
+        resolved_chapter_id
+        if mode == "chapter" and resolved_chapter_id
+        else (",".join(matched_chapter_ids) if is_subset_chapters else "full_document")
+    )
     with StateStore(db_path) as store:
         store.record_output(
-            scope=scope,
+            scope=scope_label,
             output_path=str(export_res.output_pdf_path),
             sha256=export_res.sha256,
         )
@@ -622,26 +988,97 @@ def main(argv: list[str] | None = None) -> int:
                 sha256=ch_pdf["sha256"],
             )
 
-    # Step 5: Mandatory QA validation (also marks verified chapters in SQLite)
-    qa_report, qa_json_path, qa_md_path = run_qa_validate(
+    if effective_output_format == "typst":
+        save_manifest_run(
+            saved_manifest,
+            plan=intake_plan,
+            status="typst_exported",
+            run_id=run_id,
+            db_path=db_path,
+            doc_id=ir.doc_id,
+            confirmed=True,
+            confirmed_by=auth["confirmed_by"],
+            output_sha256=export_res.sha256,
+        )
+        typst_payload = {
+            "status": "typst_exported",
+            "mode": mode,
+            "scope": scope_label,
+            "doc_id": ir.doc_id,
+            "db_path": str(db_path),
+            "output_path": str(export_res.output_pdf_path),
+            "output_format": "typst",
+            "output_sha256": export_res.sha256,
+            "collision": effective_collision,
+            "delivery_action": export_res.delivery_action,
+            "blocks_rendered": export_res.blocks_rendered,
+            "plan_hash": intake_plan.get("plan_hash"),
+            "manifest_path": str(saved_manifest),
+            "run_id": run_id,
+            "translation": t_dict,
+        }
+        if args.json:
+            print(json.dumps(typst_payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Typst source exported to: {export_res.output_pdf_path} (SHA-256: {export_res.sha256})")
+        return 0 if t_dict.get("failed_blocks", 0) == 0 else 1
+
+    # Step 5: Mandatory QA validation
+    qa_json_path: Path | None = None
+    qa_md_path: Path | None = None
+    if is_subset_chapters:
+        qa_reports: list[dict[str, Any]] = []
+        for cid in matched_chapter_ids:
+            rep, j_p, m_p = run_qa_validate(
+                db_path=db_path,
+                pdf_path=None,
+                report_out=args.report_out or str(reports_dir),
+                scope=f"chapter:{cid}",
+                chapter_selector=cid,
+                glossary_path=glossary_path,
+                override_glossary_path=override_glossary_path,
+            )
+            qa_reports.append(rep)
+            qa_json_path, qa_md_path = j_p, m_p
+        if effective_output_format == "epub":
+            rend = check_epub_rendering(epub_path=export_res.output_pdf_path, doc=export_ir, chapter_id=None)
+        else:
+            rend = check_rendering(pdf_path=export_res.output_pdf_path, doc=export_ir, chapter_id=None)
+        statuses = [r.get("validation_status", "unknown") for r in qa_reports] + [rend.get("status", "unknown")]
+        agg_status = "failed" if "failed" in statuses else ("warning" if "warning" in statuses else "passed")
+        qa_report = {
+            "validation_status": agg_status,
+            "full_completion": all(bool(r.get("full_completion")) for r in qa_reports) and agg_status != "failed",
+        }
+    else:
+        qa_report, qa_json_path, qa_md_path = run_qa_validate(
+            db_path=db_path,
+            pdf_path=export_res.output_pdf_path,
+            report_out=args.report_out or str(reports_dir),
+            scope=f"chapter:{resolved_chapter_id}" if mode == "chapter" and resolved_chapter_id else "document",
+            chapter_selector=resolved_chapter_id if mode == "chapter" else None,
+            glossary_path=glossary_path,
+            override_glossary_path=override_glossary_path,
+        )
+
+    final_val_status = str(qa_report.get("validation_status", "unknown"))
+    save_manifest_run(
+        saved_manifest,
+        plan=intake_plan,
+        status=final_val_status,
+        run_id=run_id,
         db_path=db_path,
-        pdf_path=export_res.output_pdf_path,
-        report_out=args.report_out or str(reports_dir),
-        scope=f"chapter:{resolved_chapter_id}" if mode == "chapter" and resolved_chapter_id else "document",
-        chapter_selector=resolved_chapter_id if mode == "chapter" else None,
-        glossary_path=Path(args.glossary).expanduser().resolve(),
-        override_glossary_path=(
-            Path(args.override_glossary).expanduser().resolve()
-            if args.override_glossary
-            else None
-        ),
+        doc_id=ir.doc_id,
+        confirmed=True,
+        confirmed_by=auth["confirmed_by"],
+        output_sha256=export_res.sha256,
     )
 
     # Step 6: Structured final metrics
     final_payload = {
-        "status": qa_report.get("validation_status", "unknown"),
+        "status": final_val_status,
         "mode": mode,
-        "scope": scope,
+        "scope": scope_label,
         "doc_id": ir.doc_id,
         "db_path": str(db_path),
         "chapters_total": chapters_total,
@@ -664,25 +1101,31 @@ def main(argv: list[str] | None = None) -> int:
         "translation_notes_rendered": export_res.translation_notes_rendered,
         "translation_notes_path": t_dict.get("translation_notes_path"),
         "output_path": str(export_res.output_pdf_path),
+        "output_format": effective_output_format,
+        "collision": effective_collision,
+        "delivery_action": export_res.delivery_action,
         "chapter_pdfs": chapter_outputs,
         "source_sha256": source_sha256,
         "output_sha256": export_res.sha256,
         "style_sha256": t_dict.get("style_sha256", ""),
         "glossary_sha256": t_dict.get("glossary_sha256", ""),
-        "validation_status": qa_report.get("validation_status", "unknown"),
+        "validation_status": final_val_status,
         "full_completion": qa_report.get("full_completion", False),
-        "qa_report_json": str(qa_json_path),
-        "qa_report_md": str(qa_md_path),
+        "qa_report_json": str(qa_json_path) if qa_json_path else None,
+        "qa_report_md": str(qa_md_path) if qa_md_path else None,
         "chapter_detection": chapter_detection,
         "ocr_summary": ocr_summary,
         "upsert": upsert_info,
+        "plan_hash": intake_plan.get("plan_hash"),
+        "manifest_path": str(saved_manifest),
+        "run_id": run_id,
     }
 
     if args.json:
         print(json.dumps(final_payload, indent=2, ensure_ascii=False))
     else:
         print("=" * 68)
-        print(f"Agy Document Translator ({mode}: {scope}) — {final_payload['validation_status'].upper()}")
+        print(f"Agy Document Translator ({mode}: {scope_label}) — {final_val_status.upper()}")
         print("=" * 68)
         print(f"Document ID:        {ir.doc_id}")
         print(f"Chapters:           {len(t_dict.get('chapters_requested', []))}/{chapters_total} (reused={t_dict.get('chapters_reused', [])})")
@@ -704,13 +1147,14 @@ def main(argv: list[str] | None = None) -> int:
                 f"mean_conf={ocr_summary.get('mean_ocr_confidence')} | "
                 f"manual_review={len(ocr_summary.get('manual_review_block_ids') or [])}"
             )
-        print(f"Output PDF:         {export_res.output_pdf_path}")
+        print(f"Output ({effective_output_format}):      {export_res.output_pdf_path}")
         print(f"Output SHA-256:     {export_res.sha256}")
         if export_res.chapter_pdfs:
             print(f"Chapter PDFs:       {len(export_res.chapter_pdfs)} emitted")
-        print(f"QA Report:          {qa_md_path}")
+        if qa_md_path:
+            print(f"QA Report:          {qa_md_path}")
 
-    return 0 if qa_report.get("validation_status") != "failed" and t_dict.get("failed_blocks", 0) == 0 else 1
+    return 0 if final_val_status != "failed" and t_dict.get("failed_blocks", 0) == 0 else 1
 
 
 if __name__ == "__main__":

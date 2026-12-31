@@ -686,6 +686,11 @@ class DocumentTranslator:
         glossary = GlossaryManager.load(
             base_path=self.config.glossary_path,
             override_path=self.config.override_glossary_path,
+            doc_type=(
+                detected_doc.doc_type
+                if detected_doc.doc_type == "fiction_narrative"
+                else tone_profile.doc_type
+            ),
         )
         glossary_entries = glossary.get_entries_as_dicts()
         computed_cfg_hash, is_legacy_compat = compute_tone_config_hash(
@@ -760,6 +765,7 @@ class DocumentTranslator:
             affected_chapters=affected_chapters,
             unresolved_terms_path=str(unresolved_path),
             translation_notes_path=str(notes_report_path),
+            warnings=[w["message"] for w in glossary.warnings],
         )
 
         # Reload fresh blocks & chapters after invalidations

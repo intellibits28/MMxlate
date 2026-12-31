@@ -1894,5 +1894,26 @@ def detect_math_regions(norm_page: NormalizedPageGeometry) -> tuple[MathRegionCa
                 seq += 1
 
     y_bucket_h = max(4.0, 0.45 * body_sz)
-    all_regions.sort(key=lambda r: (r.column_index, round((0.5 * (r.bbox[1] + r.bbox[3])) / y_bucket_h), r.bbox[0]))
-    return tuple(all_regions)
+    by_col: dict[int, list[MathRegionCandidate]] = {}
+    for reg in all_regions:
+        by_col.setdefault(reg.column_index, []).append(reg)
+
+    sorted_regions: list[MathRegionCandidate] = []
+    for col_idx in sorted(by_col.keys()):
+        col_regs = sorted(
+            by_col[col_idx],
+            key=lambda r: (0.5 * (r.bbox[1] + r.bbox[3]), r.bbox[0], r.bbox[1]),
+        )
+        bands: list[list[MathRegionCandidate]] = []
+        band_anchor_cy = 0.0
+        for reg in col_regs:
+            cy = 0.5 * (reg.bbox[1] + reg.bbox[3])
+            if not bands or abs(cy - band_anchor_cy) > y_bucket_h:
+                bands.append([reg])
+                band_anchor_cy = cy
+            else:
+                bands[-1].append(reg)
+        for band in bands:
+            band.sort(key=lambda r: (r.bbox[0], r.bbox[1]))
+            sorted_regions.extend(band)
+    return tuple(sorted_regions)

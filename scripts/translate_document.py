@@ -24,7 +24,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from engine.context_manager import DEFAULT_STYLE_PATH
-from engine.intake import build_intake_plan, format_intake_prompt
+from engine.intake import (
+    EXIT_SLOTS_INCOMPLETE,
+    build_intake_plan,
+    format_intake_prompt,
+    resolve_manifest_path,
+    save_manifest_run,
+    verify_plan_confirmation,
+)
 from engine.ir import StateStore
 from engine.translator import ChapterSelectionError, DocumentTranslator, TranslationConfig
 
@@ -184,7 +191,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--intake",
         action="store_true",
-        help="Show grouped interactive intake / clarification check before translating (unless --yes).",
+        help="Show grouped interactive intake / 6-slot clarification check before translating (unless --yes).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate slots, persist `.mmxlate/manifest.json`, and exit without translating.",
+    )
+    parser.add_argument(
+        "--confirm-plan",
+        default=None,
+        help="Confirm a dry-run plan hash before executing translation.",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional path to `.mmxlate/manifest.json`.",
+    )
+    parser.add_argument("--scope", default=None, help="Scope (`all`, chapter selector, or range) for intake.")
+    parser.add_argument("--output", "-o", default=None, help="Optional output path for intake/format validation.")
+    parser.add_argument(
+        "--output-format",
+        choices=("pdf", "epub", "typst"),
+        default=None,
+        help="Optional output format (`pdf`, `epub`, `typst`) for intake validation.",
+    )
+    parser.add_argument(
+        "--pdf-mode",
+        choices=("text", "ocr", "auto"),
+        default=None,
+        help="PDF mode (`text`, `ocr`, `auto`) for intake validation.",
+    )
+    parser.add_argument(
+        "--collision",
+        choices=("resume", "skip", "overwrite"),
+        default=None,
+        help="Collision policy (`resume`, `skip`, `overwrite`) for intake/execution.",
     )
     parser.add_argument(
         "--yes",
@@ -211,7 +254,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _configure_utf8_stdio() -> None:
+    """Ensure stdout/stderr emit UTF-8 cleanly even under Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -221,13 +276,26 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = args.mode or ("chapter" if args.chapter else "full-book")
 
-    if args.intake and not args.yes:
+    if args.intake or args.dry_run or args.confirm_plan:
+        if not args.db.exists():
+            msg = f"SQLite progress DB not found: {args.db}"
+            if args.json_output:
+                print(json.dumps({"status": "error", "error": msg}, ensure_ascii=False, indent=2))
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return EXIT_SLOTS_INCOMPLETE
         with StateStore(args.db) as store:
             ir_doc = store.load_document()
-            ch_res = store.resolve_chapter_selector(args.chapter) if args.chapter else None
+            ch_res = (
+                store.resolve_chapter_selector(args.chapter)
+                if args.chapter and not args.scope
+                else None
+            )
         plan = build_intake_plan(
             source_path=ir_doc.source_path,
             ir=ir_doc,
+            output_path=args.output,
+            output_format=args.output_format,
             mode=args.mode,
             chapter=args.chapter,
             chapter_resolution=ch_res,
@@ -239,12 +307,72 @@ def main(argv: list[str] | None = None) -> int:
             ),
             explicit_doc_type=args.doc_type,
             mixed_register=args.mixed_register,
+            pdf_mode=args.pdf_mode,
+            scope=args.scope,
+            collision=args.collision,
+            glossary_path=args.glossary,
+            override_glossary_path=args.override_glossary,
+            db_path=args.db,
+            require_output=bool(args.output or args.output_format),
         )
-        if args.json_output:
-            print(json.dumps(plan, ensure_ascii=False, indent=2))
-        else:
-            print(format_intake_prompt(plan))
-        return 0
+        m_path = resolve_manifest_path(
+            workspace=args.db.parent.parent if args.db.parent.name == "progress" else args.db.parent,
+            manifest_path=args.manifest,
+            repo_root=REPO_ROOT,
+        )
+        if args.dry_run or args.manifest:
+            saved_m, run_id = save_manifest_run(
+                m_path,
+                plan=plan,
+                status=plan["gate_status"],
+                db_path=args.db,
+                doc_id=ir_doc.doc_id,
+            )
+            plan["manifest_path"] = str(saved_m)
+            plan["run_id"] = run_id
+
+        if args.dry_run or (args.intake and not args.yes and not args.confirm_plan):
+            if args.json_output:
+                print(json.dumps(plan, ensure_ascii=False, indent=2))
+            else:
+                print(format_intake_prompt(plan))
+            return int(plan.get("exit_code", EXIT_SLOTS_INCOMPLETE))
+
+        auth = verify_plan_confirmation(
+            plan,
+            confirm_plan=args.confirm_plan,
+            auto_confirm=args.yes,
+        )
+        if not auth["authorized"]:
+            if args.json_output:
+                print(
+                    json.dumps(
+                        {**plan, "status": auth["reason"], "confirmation": auth},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"ERROR: Plan confirmation failed ({auth['reason']}).", file=sys.stderr)
+            return int(auth["exit_code"])
+
+        if args.manifest or args.confirm_plan:
+            save_manifest_run(
+                m_path,
+                plan=plan,
+                status="confirmed",
+                db_path=args.db,
+                doc_id=ir_doc.doc_id,
+                confirmed=True,
+                confirmed_by=auth["confirmed_by"],
+            )
+
+        scope_slot = (plan.get("slots") or {}).get("scope") or {}
+        if scope_slot.get("effective_mode") == "chapter" and scope_slot.get("chapter_ids"):
+            mode = "chapter"
+            args.chapter = scope_slot["chapter_ids"][0]
+        elif scope_slot.get("effective_mode") == "full-book":
+            mode = "full-book"
 
     config = TranslationConfig(
         db_path=args.db,

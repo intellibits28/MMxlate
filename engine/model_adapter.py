@@ -539,7 +539,14 @@ class GenericCliAdapter(_BaseSubprocessCliAdapter):
             raise ValueError(
                 "GenericCliAdapter requires `--cli-cmd` or environment variable MMXLATE_CLI_CMD"
             )
-        tokens = shlex.split(raw_cmd)
+        tokens = shlex.split(raw_cmd, posix=(os.name != "nt"))
+        if os.name == "nt":
+            cleaned_tokens: list[str] = []
+            for tok in tokens:
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                    tok = tok[1:-1]
+                cleaned_tokens.append(tok)
+            tokens = cleaned_tokens
         if not tokens:
             raise ValueError("MMXLATE_CLI_CMD parsed to an empty command")
         super().__init__(

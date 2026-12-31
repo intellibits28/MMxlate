@@ -19,8 +19,39 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_GLOSSARY_PATH = REPO_ROOT / "config" / "glossary.json"
+DEFAULT_FICTION_GLOSSARY_PATH = REPO_ROOT / "config" / "glossary_fiction.json"
 _MAX_EXCLUDE_PATTERN_LEN = 256
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*?][^)]*\)[+*?{]")
+
+
+def check_glossary_domain_alignment(
+    glossary_path: Optional[Path | str],
+    doc_type: Optional[str],
+) -> Optional[dict[str, Any]]:
+    """Warn/suggest `config/glossary_fiction.json` when doc_type is `fiction_narrative`."""
+    dt = (doc_type or "").strip().lower()
+    if dt != "fiction_narrative":
+        return None
+    selected_p = Path(glossary_path).expanduser().resolve() if glossary_path else None
+    fiction_p = DEFAULT_FICTION_GLOSSARY_PATH.resolve()
+    if selected_p is not None and (
+        selected_p == fiction_p or selected_p.name.lower() == "glossary_fiction.json"
+    ):
+        return None
+    return {
+        "code": "fiction_glossary_recommended",
+        "severity": "warning",
+        "doc_type": "fiction_narrative",
+        "selected_glossary": str(selected_p) if selected_p else None,
+        "recommended_glossary": str(DEFAULT_FICTION_GLOSSARY_PATH),
+        "message": (
+            "Detected document type 'fiction_narrative', but 'config/glossary_fiction.json' is not selected "
+            f"(current: {selected_p or 'none'}). Technical glossary entries may distort literary prose; "
+            "consider passing `--glossary config/glossary_fiction.json`."
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -205,10 +236,12 @@ class GlossaryManager:
         *,
         version: str = "1.0",
         sources: Optional[Sequence[Path]] = None,
+        warnings: Optional[Sequence[dict[str, Any]]] = None,
     ) -> None:
         self.version = version
         self.sources: list[Path] = list(sources or [])
         self.entries: list[GlossaryEntry] = list(entries)
+        self.warnings: list[dict[str, Any]] = list(warnings or [])
         src_desc = ", ".join(str(s) for s in self.sources)
         self._compiled: list[tuple[GlossaryEntry, list[re.Pattern[str]], list[re.Pattern[str]]]] = [
             (
@@ -241,20 +274,23 @@ class GlossaryManager:
         cls,
         base_path: Optional[Path] = None,
         override_path: Optional[Path] = None,
+        *,
+        doc_type: Optional[str] = None,
     ) -> "GlossaryManager":
         """Load base glossary and optionally merge a project override glossary."""
         merged: dict[str, GlossaryEntry] = {}
         versions: list[str] = []
         loaded_sources: list[Path] = []
+        warnings: list[dict[str, Any]] = []
 
-        for path in (base_path, override_path):
+        for kind, path in (("base", base_path), ("override", override_path)):
             if path is None:
                 continue
-            resolved = Path(path)
-            if not resolved.exists():
-                if path is override_path:
+            resolved = Path(path).expanduser()
+            if not resolved.exists() or not resolved.is_file():
+                if kind == "override":
                     raise FileNotFoundError(f"Override glossary not found: {resolved}")
-                continue
+                raise FileNotFoundError(f"Glossary not found: {resolved}")
             ver, entries = _load_glossary_file(resolved)
             versions.append(ver)
             loaded_sources.append(resolved)
@@ -262,9 +298,20 @@ class GlossaryManager:
                 key = entry.source_term if entry.case_sensitive else entry.source_term.lower()
                 merged[key] = entry
 
+        if doc_type:
+            warn = check_glossary_domain_alignment(base_path, doc_type)
+            if warn is not None:
+                warnings.append(warn)
+                logger.warning("%s", warn["message"])
+
         combined_version = "+".join(versions) if versions else "0.0"
         ordered_entries = sorted(merged.values(), key=lambda e: (-len(e.source_term), e.source_term.lower()))
-        return cls(ordered_entries, version=combined_version, sources=loaded_sources)
+        return cls(
+            ordered_entries,
+            version=combined_version,
+            sources=loaded_sources,
+            warnings=warnings,
+        )
 
     def match_text(self, text: str, *, block_type: Optional[str] = None) -> list[GlossaryEntry]:
         """Return all glossary entries whose source term or alias appears in `text`.

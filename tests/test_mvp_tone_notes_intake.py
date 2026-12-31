@@ -407,7 +407,7 @@ class TestIntakeAndTokenGuardrails(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, 2, proc.stderr)
             out = json.loads(proc.stdout)
             plan = out["intake_plan"]
             ids = {c["id"] for c in plan["clarifications"]}

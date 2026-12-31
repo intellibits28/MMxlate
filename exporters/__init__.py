@@ -12,6 +12,7 @@ from exporters.pdf_exporter import (
     TypstCompileError,
     TypstPDFExporter,
     deliver_pdf_atomically,
+    deliver_typst_atomically,
     escape_typst_content,
     escape_typst_string,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "TypstPDFExporter",
     "deliver_epub_atomically",
     "deliver_pdf_atomically",
+    "deliver_typst_atomically",
     "escape_typst_content",
     "escape_typst_string",
 ]

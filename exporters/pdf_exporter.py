@@ -815,6 +815,7 @@ class ExportResult:
     math_fallback_events: list[dict[str, Any]] = field(default_factory=list)
     math_status_counts: dict[str, int] = field(default_factory=dict)
     override_decisions: list[dict[str, Any]] = field(default_factory=list)
+    delivery_action: str = "written"
 
 
 def _filter_active_notes(
@@ -996,25 +997,18 @@ def _compute_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def deliver_pdf_atomically(
-    temp_pdf: str | Path,
+_ALLOWED_COLLISION_POLICIES = frozenset({"resume", "skip", "overwrite"})
+
+
+def _validate_delivery_destination(
     dest_path: str | Path,
     source_path: str | Path | None = None,
+    *,
+    collision: str = "overwrite",
+    forbid_typst_extension: bool = False,
 ) -> tuple[Path, str]:
-    """FUSE-safe atomic PDF delivery that NEVER overwrites the source document.
-
-    Writes to `<dest_dir>/.<dest_name>.tmp`, flushes and fsyncs, verifies exact
-    size and SHA-256 against `temp_pdf`, then atomically replaces `dest_path`.
-    """
-    src_temp = Path(temp_pdf).expanduser().resolve()
+    """Validate destination path, source-overwrite protection, and collision policy."""
     dst = Path(dest_path).expanduser().resolve()
-
-    if not src_temp.exists() or not src_temp.is_file():
-        raise FileNotFoundError(f"Compiled temp PDF does not exist: {src_temp}")
-    expected_size = src_temp.stat().st_size
-    if expected_size <= 0:
-        raise ValueError(f"Compiled temp PDF is empty: {src_temp}")
-
     if source_path is not None:
         orig_real = os.path.realpath(str(Path(source_path).expanduser()))
         dst_real = os.path.realpath(str(dst))
@@ -1022,6 +1016,47 @@ def deliver_pdf_atomically(
             raise ValueError(
                 f"Refusing to overwrite source document: {dst} matches source {source_path}"
             )
+    if forbid_typst_extension and dst.suffix.lower() == ".typ":
+        raise ValueError(
+            f"Refusing to write binary PDF bytes to Typst source path: {dst}"
+        )
+    policy = (collision or "overwrite").strip().lower()
+    if policy not in _ALLOWED_COLLISION_POLICIES:
+        raise ValueError(
+            f"Unsupported collision policy {collision!r}; expected one of: resume, skip, overwrite"
+        )
+    return dst, policy
+
+
+def deliver_pdf_atomically(
+    temp_pdf: str | Path,
+    dest_path: str | Path,
+    source_path: str | Path | None = None,
+    *,
+    collision: str = "overwrite",
+) -> tuple[Path, str]:
+    """FUSE-safe atomic PDF delivery that NEVER overwrites the source document.
+
+    Enforces `collision` (`resume`, `skip`, `overwrite`) BEFORE calling `os.replace`,
+    and refuses writing binary PDF bytes to `.typ` paths.
+    """
+    src_temp = Path(temp_pdf).expanduser().resolve()
+    dst, policy = _validate_delivery_destination(
+        dest_path,
+        source_path=source_path,
+        collision=collision,
+        forbid_typst_extension=True,
+    )
+
+    if not src_temp.exists() or not src_temp.is_file():
+        raise FileNotFoundError(f"Compiled temp PDF does not exist: {src_temp}")
+    expected_size = src_temp.stat().st_size
+    if expected_size <= 0:
+        raise ValueError(f"Compiled temp PDF is empty: {src_temp}")
+
+    if policy == "skip" and dst.exists():
+        logger.info("Collision policy 'skip': keeping existing PDF at %s", dst)
+        return dst, _compute_sha256(dst)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_sibling = dst.parent / f".{dst.name}.tmp"
@@ -1047,6 +1082,59 @@ def deliver_pdf_atomically(
             raise IOError(
                 f"Atomic delivery SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
             )
+
+        if policy == "skip" and dst.exists():
+            tmp_sibling.unlink(missing_ok=True)
+            return dst, _compute_sha256(dst)
+
+        os.replace(tmp_sibling, dst)
+        return dst, expected_sha
+    except Exception:
+        try:
+            if tmp_sibling.exists():
+                tmp_sibling.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def deliver_typst_atomically(
+    typ_content: str,
+    dest_path: str | Path,
+    source_path: str | Path | None = None,
+    *,
+    collision: str = "overwrite",
+) -> tuple[Path, str]:
+    """FUSE-safe atomic Typst `.typ` delivery respecting collision policy and source protection."""
+    dst, policy = _validate_delivery_destination(
+        dest_path,
+        source_path=source_path,
+        collision=collision,
+        forbid_typst_extension=False,
+    )
+    if policy == "skip" and dst.exists():
+        logger.info("Collision policy 'skip': keeping existing Typst source at %s", dst)
+        return dst, _compute_sha256(dst)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_sibling = dst.parent / f".{dst.name}.tmp"
+    encoded = typ_content.encode("utf-8")
+    expected_sha = hashlib.sha256(encoded).hexdigest()
+
+    try:
+        with open(tmp_sibling, "wb") as wf:
+            wf.write(encoded)
+            wf.flush()
+            os.fsync(wf.fileno())
+
+        actual_sha = _compute_sha256(tmp_sibling)
+        if actual_sha != expected_sha:
+            raise IOError(
+                f"Atomic Typst delivery SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+            )
+        if policy == "skip" and dst.exists():
+            tmp_sibling.unlink(missing_ok=True)
+            return dst, _compute_sha256(dst)
 
         os.replace(tmp_sibling, dst)
         return dst, expected_sha
@@ -2474,6 +2562,73 @@ class TypstPDFExporter:
             "reconstruction_failed": int(st.get("math_reconstruction_failed", 0)),
         }
 
+    def export_typst(
+        self,
+        ir: DocumentIR,
+        output_path: str | Path,
+        workspace_dir: str | Path,
+        chapter_id: str | None = None,
+        allow_partial: bool = False,
+        translation_notes: list[Any] | None = None,
+        notes_mode: str = "appendix",
+        collision: str = "overwrite",
+    ) -> ExportResult:
+        """Render Typst `.typ` source without compiling binary PDF and deliver atomically."""
+        mode_norm = (notes_mode or "appendix").strip().lower()
+        if mode_norm not in {"none", "appendix", "chapter-end"}:
+            raise ValueError(f"Unsupported notes_mode: {notes_mode!r}")
+
+        completeness = self._check_completeness(ir, chapter_id=chapter_id)
+        if not completeness["is_complete"] and not allow_partial:
+            raise IncompleteTranslationError(
+                f"Refusing to export {'chapter ' + chapter_id if chapter_id else 'full-book'} Typst source: "
+                f"{completeness['incomplete_blocks']} translatable block(s) remain unfinished "
+                f"across {completeness['incomplete_chapters']}. Pass --allow-partial to override.",
+                incomplete_summary=completeness,
+            )
+
+        workspace = Path(workspace_dir).expanduser().resolve()
+        temp_doc_dir = workspace / "temp" / ir.doc_id
+        temp_doc_dir.mkdir(parents=True, exist_ok=True)
+        fallback_events: list[dict[str, Any]] = []
+        override_decisions: list[dict[str, Any]] = []
+
+        typ_source, stats = self.render_typst_source(
+            ir,
+            temp_doc_dir,
+            chapter_id=chapter_id,
+            translation_notes=translation_notes,
+            notes_mode=mode_norm,
+            fallback_events=fallback_events,
+            override_decisions=override_decisions,
+        )
+        dst_resolved = Path(output_path).expanduser().resolve()
+        existed_before = dst_resolved.exists()
+        delivered_path, sha256 = deliver_typst_atomically(
+            typ_content=typ_source,
+            dest_path=output_path,
+            source_path=ir.source_path,
+            collision=collision,
+        )
+        action = "skipped" if (collision == "skip" and existed_before) else "written"
+        return ExportResult(
+            typ_path=delivered_path,
+            temp_pdf_path=delivered_path,
+            output_pdf_path=delivered_path,
+            sha256=sha256,
+            blocks_rendered=stats["blocks_rendered"],
+            images_embedded=stats["images_embedded"],
+            equation_images_embedded=stats["equation_images_embedded"],
+            untranslated_warnings=stats["untranslated_warnings"],
+            mode=("chapter" if chapter_id is not None else "full-book"),
+            chapter_pdfs=[],
+            translation_notes_rendered=int(stats.get("translation_notes_rendered", 0)),
+            math_fallback_events=fallback_events,
+            math_status_counts=self._status_counts(stats),
+            override_decisions=override_decisions,
+            delivery_action=action,
+        )
+
     def export_pdf(
         self,
         ir: DocumentIR,
@@ -2485,6 +2640,7 @@ class TypstPDFExporter:
         emit_chapters: bool = False,
         translation_notes: list[Any] | None = None,
         notes_mode: str = "appendix",
+        collision: str = "overwrite",
     ) -> ExportResult:
         """Generate Typst source (Chapter or streaming Full-Book), compile, and deliver atomically."""
         mode_norm = (notes_mode or "appendix").strip().lower()
@@ -2545,10 +2701,12 @@ class TypstPDFExporter:
                 typ_path.write_text(typ_source, encoding="utf-8")
                 self.compile_typst(typ_path=typ_path, pdf_path=temp_pdf_path, root_dir=temp_doc_dir)
 
+            existed_before = Path(output_path).expanduser().resolve().exists()
             delivered_path, sha256 = deliver_pdf_atomically(
                 temp_pdf=temp_pdf_path,
                 dest_path=output_path,
                 source_path=ir.source_path,
+                collision=collision,
             )
             if not keep_typ:
                 typ_path.unlink(missing_ok=True)
@@ -2568,6 +2726,7 @@ class TypstPDFExporter:
                 math_fallback_events=ch_fallback_events,
                 math_status_counts=self._status_counts(stats),
                 override_decisions=ch_override_decisions,
+                delivery_action=("skipped" if (collision == "skip" and existed_before) else "written"),
             )
 
         # --- Full-Book Mode (streaming per-chapter Typst partials via #include) ---
@@ -2797,10 +2956,12 @@ class TypstPDFExporter:
                 raise
             typ_path, temp_pdf_path, total_stats, partial_typ_paths, chapter_pdfs, notes_rendered_total, book_fallback_events, book_override_decisions = _build_full_book_pass(bad_keys)
 
+        existed_before = Path(output_path).expanduser().resolve().exists()
         delivered_path, sha256 = deliver_pdf_atomically(
             temp_pdf=temp_pdf_path,
             dest_path=output_path,
             source_path=ir.source_path,
+            collision=collision,
         )
 
         if not keep_typ:
@@ -2823,4 +2984,5 @@ class TypstPDFExporter:
             math_fallback_events=book_fallback_events,
             math_status_counts=self._status_counts(total_stats),
             override_decisions=book_override_decisions,
+            delivery_action=("skipped" if (collision == "skip" and existed_before) else "written"),
         )

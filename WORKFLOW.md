@@ -11,6 +11,25 @@ This runbook defines the complete **v1.0 (Phases 1–5)** operational workflow f
 3. For scanned or mixed PDFs, verify local Tesseract (`tesseract --version` and `tesseract --list-langs` includes `eng`).
 4. Optional global plugin check: `agy plugin list` should show `agy-document-translator (enabled, 1.0.0)` so natural-language translation works from any directory.
 5. Never write output files over the original source document. Use a separate path such as `/storage/emulated/0/Documents/Translated/<stem>_mm.pdf`.
+6. **Mandatory Pre-Flight Dry-Run & HITL Confirmation Gate:** Always run `--dry-run` before extraction or translation to validate all 6 slots (`source_path`, `output_path` + `--output-format pdf|epub|typst`, `--pdf-mode text|ocr|auto`, `--scope`, `--collision resume|skip|overwrite`, `--glossary`) and persist `.mmxlate/manifest.json` (`plan_hash`). Proceed only after HITL confirmation (`--confirm-plan <hash>`). **Never** silently fall back to `full-book` on multi-chapter documents and **never** translate books directly in chat.
+
+---
+
+## 1A. 6-Slot Intent & HITL Dry-Run Gate (`--dry-run` / `--confirm-plan`)
+
+Every `scripts/translate_book.py` run (and `--intake` / `--dry-run` checks in `scripts/inspect_document.py` and `scripts/translate_document.py`) validates 6 required slots before touching SQLite or invoking any model:
+1. **`source_path`**: Validates `.pdf`, `.epub`, or `.docx` readability; invokes `discover_documents()` disambiguation when missing or pointing to a directory.
+2. **`output_path` + `--output-format`**: Supports `pdf`, `epub`, and `typst` (`.typ`), refuses extension/format mismatches (e.g., `.typ` with `--output-format pdf`) and source-overwrite destinations.
+3. **`--pdf-mode` (`text` | `ocr` | `auto`)**: Maps cleanly to parser `--ocr` (`off` | `force` | `auto`), surfaces warnings against `InspectionReport.ocr_dependent_pages`, and rejects conflicting `--pdf-mode` + `--ocr` flags.
+4. **`--scope` / `--chapter` / `--pages`**: Supports `all`, single chapter selectors, comma lists, or numeric ranges (`1-3`); rejects `--pages` vs `--chapter` conflicts and blocks multi-chapter documents without explicit scope (no silent `full-book` fallback).
+5. **`--collision` (`resume` | `skip` | `overwrite`)**: Checks both destination output and `workspace/progress/<doc_id>.db`; enforces `skip` cleanly before `os.replace`.
+6. **`--glossary`**: Raises `FileNotFoundError` when an explicit glossary path is missing and warns/suggests `config/glossary_fiction.json` when `detect_document_type()` reports `fiction_narrative`.
+
+Distinct gate exit codes:
+- `0`: Completed (or skipped cleanly under `--collision skip`).
+- `2`: Missing, invalid, conflicting, or ambiguous required slots (`EXIT_SLOTS_INCOMPLETE`).
+- `4`: Dry-run / all slots ready, awaiting HITL confirmation (`EXIT_AWAITING_CONFIRMATION`).
+- `5`: `--confirm-plan <hash>` does not match current `.mmxlate/manifest.json` plan hash (`EXIT_PLAN_HASH_MISMATCH`).
 
 ---
 
@@ -71,25 +90,52 @@ If the selector is **ambiguous** or **not found**, all CLIs exit with code `2` a
 
 ### Chapter Mode (Standalone Burmese Chapter PDF)
 ```bash
+# 1. Dry-run gate
 python3 scripts/translate_book.py \
   --input "/path/to/book.{pdf,epub,docx}" \
   --mode chapter \
   --chapter 2 \
   --output "/storage/emulated/0/Documents/Translated/book_ch002_mm.pdf" \
+  --collision resume \
   --adapter agy \
+  --dry-run --json
+
+# 2. Execute with HITL-confirmed plan_hash
+python3 scripts/translate_book.py \
+  --input "/path/to/book.{pdf,epub,docx}" \
+  --mode chapter \
+  --chapter 2 \
+  --output "/storage/emulated/0/Documents/Translated/book_ch002_mm.pdf" \
+  --collision resume \
+  --adapter agy \
+  --confirm-plan <plan_hash> \
   --json
 ```
 Produces a standalone Burmese PDF with chapter title banner, source-book provenance subtitle, figures, equations (PDF/OCR crops or Typst MathML/OMML), merged tables, native numbered lists, and marks `ch_002` verified (`validation_status="passed"`) in SQLite upon QA pass.
 
 ### Full-Book Mode (Sequential + Verified Cache Reuse)
 ```bash
+# 1. Dry-run gate
 python3 scripts/translate_book.py \
   --input "/path/to/book.{pdf,epub,docx}" \
   --mode full-book \
   --emit-chapters \
-  --ocr auto \
+  --pdf-mode auto \
+  --collision resume \
   --output "/storage/emulated/0/Documents/Translated/book_mm.pdf" \
   --adapter agy \
+  --dry-run --json
+
+# 2. Execute with HITL-confirmed plan_hash
+python3 scripts/translate_book.py \
+  --input "/path/to/book.{pdf,epub,docx}" \
+  --mode full-book \
+  --emit-chapters \
+  --pdf-mode auto \
+  --collision resume \
+  --output "/storage/emulated/0/Documents/Translated/book_mm.pdf" \
+  --adapter agy \
+  --confirm-plan <plan_hash> \
   --json
 ```
 Key guarantees:

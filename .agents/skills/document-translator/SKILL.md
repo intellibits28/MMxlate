@@ -17,8 +17,12 @@ Use this skill whenever the user asks to translate a digital (single- or multi-c
 4. **Strict non-mutation & Structured Translation Notes (`--notes-mode appendix|chapter-end|none`):**
    - **Never** silently alter, "fix", or guess suspected errors in `source_text` or equations (`trg_blocks_immutable_source_text` enforces this in SQLite). Always translate literally (or preserve source/math) and record a structured Translation Note instead.
    - MVP note categories (`schemas/translation_notes.json`): `extraction_uncertainty`, `possible_source_error`, and `terminology_ambiguity`. Unconfirmed model notes carry `[မူရင်းသံသယ — စစ်ဆေးရန်]`.
-5. **Interactive Pre-Flight Intake & Auto Tone Selection (`--intake`, `--tone`, `--doc-type`, `--mixed-register`):**
-   - Priority chain: `Explicit User Tone (--tone / --register)` > `Auto-detected Document Type` > `Default (natural, clear, accurate self-study / formal-neutral Burmese; keep established technical/math terms in English)`.
+5. **Mandatory Pre-Flight 6-Slot Intent & HITL Dry-Run Gate (`--dry-run`, `--confirm-plan <hash>`, `.mmxlate/manifest.json`):**
+   - Always run `--dry-run` first (and wait for explicit HITL confirmation via `--confirm-plan <hash>`) before extracting, mutating SQLite, or translating.
+   - Validate all 6 slots: `source_path` (`.pdf`/`.epub`/`.docx` + `discover_documents()` disambiguation), `output_path` + aligned `--output-format` (`pdf` | `epub` | `typst`, never writing binary PDF bytes to `.typ`), `--pdf-mode` (`text` | `ocr` | `auto` -> parser `off` | `force` | `auto`), `--scope` (`all`, chapter selector/list/range, conflict checks with `--pages`), `--collision` (`resume` | `skip` | `overwrite` across both output destination and `workspace/progress/<doc_id>.db`), and `--glossary` (fails with `FileNotFoundError` if missing; suggests `config/glossary_fiction.json` for `fiction_narrative`).
+   - **Never** silently fall back to `full-book` on a multi-chapter document when scope is unspecified, and **never** translate book/chapter content directly in chat (always use the CLI pipeline or `batch-export`/`batch-import` handoff).
+   - Gate exit codes: `2` = missing/invalid/ambiguous slots, `4` = dry-run / awaiting HITL confirmation, `5` = `--confirm-plan` hash mismatch.
+   - Priority chain for tone: `Explicit User Tone (--tone / --register)` > `Auto-detected Document Type` > `Default (natural, clear, accurate self-study / formal-neutral Burmese; keep established technical/math terms in English)`.
    - `--tone` accepts either a preset (`default`, `academic_paper`, `textbook_tutorial`, `technical_manual`, `legal_document`, `business_report`, `general_article`, `fiction_narrative`) or a free-text custom tone description.
 6. **Token & Cost Guardrails (`--compact-prompt`, hash deduplication):** Pass `--compact-prompt` for long/math-heavy books (~350–450 token core prompt while still verifying full `style_sha256`), word-boundary scoped glossary matching, SQLite `source_text_sha256` deduplication, and targeted retries on failing blocks only.
 7. **Preserve reading order, visual, table, list, hyperlink & mathematical integrity:**
@@ -41,20 +45,30 @@ See [`WORKFLOW.md`](../../../WORKFLOW.md) and [`docs/USER_GUIDE.md`](../../../do
 Supported adapters: `claude`, `codex`, `gemini`, `agy`, `cli` (`--cli-cmd`), `openai`, `batch-export`, `batch-import`.
 
 ```bash
-# Chapter mode
+# 1. Pre-flight Dry-Run Gate (persists .mmxlate/manifest.json and returns plan_hash; exit 4 when ready, 2 if slots incomplete)
 python3 scripts/translate_book.py \
   --input "<source.{pdf,epub,docx}>" \
   --mode chapter --chapter 2 \
   --output "<dest_ch002_mm.pdf>" \
-  --adapter claude --json
+  --output-format pdf --pdf-mode auto --collision resume \
+  --adapter claude --dry-run --json
 
-# Full-book mode
+# 2. Execute after HITL confirmation with --confirm-plan <plan_hash>
+python3 scripts/translate_book.py \
+  --input "<source.{pdf,epub,docx}>" \
+  --mode chapter --chapter 2 \
+  --output "<dest_ch002_mm.pdf>" \
+  --output-format pdf --pdf-mode auto --collision resume \
+  --adapter claude --confirm-plan <plan_hash> --json
+
+# Full-book mode (after --dry-run + HITL --confirm-plan <plan_hash>)
 python3 scripts/translate_book.py \
   --input "<source.{pdf,epub,docx}>" \
   --mode full-book --emit-chapters \
-  --ocr auto --ocr-lang eng --ocr-dpi 300 --ocr-min-conf 70.0 \
+  --pdf-mode auto --ocr-lang eng --ocr-dpi 300 --ocr-min-conf 70.0 \
+  --collision resume \
   --output "<dest_book_mm.pdf>" \
-  --adapter openai --json
+  --adapter openai --confirm-plan <plan_hash> --json
 ```
 
 ### Modular Step-by-Step Pipeline
