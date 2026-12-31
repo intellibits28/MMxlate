@@ -1,6 +1,6 @@
 # MMxlate Owner Decisions Log
 
-Canonical ledger of binding Owner decisions across recent stages (`2026-12-24` through `2026-12-27`). Supporting full reports live in the external Downloads evidence archive referenced below by SHA-256.
+Canonical ledger of binding Owner decisions across recent stages (`2026-12-24` through `2026-12-31`). Supporting full reports live in the external Downloads evidence archive referenced below by SHA-256.
 
 ---
 
@@ -52,3 +52,11 @@ Canonical ledger of binding Owner decisions across recent stages (`2026-12-24` t
 - **`OD-S2` Numerals Policy:** Preserve Western digits (`0-9`) in STEM equations, tables, metrics, units, citations, and dates.
 - **`OD-S3` Packaging & Token Caps:** Store adapted overlays under `config/style_profiles/` with hard limits of `<= 400` core tokens (`360`) and `<= 200` tone overlay tokens (`162–182`), enforcing MMxlate precedence (`STYLE.md`, placeholder immutability, fail-closed math, post-translation glossary QA — never pre-replacement).
 - **`OD-S4` SkimLingo Cloud Archive:** Exclude all `7` remaining skills from `~/play-ground/xlate` and archive them externally for future SkimLingo Cloud use (`Sagar_Skills_Adaptation_Report.md`, SHA-256 `409647e9...`).
+
+---
+
+## 6. Intent Gate, Tone Ask-Back & Initial GitHub Release `v1.4.0` (`2026-12-31`)
+
+- **6-Slot Pre-Flight & HITL Dry-Run Gate (PR #1, `32d872a`):** Explicit `--glossary` paths that do not exist raise `FileNotFoundError` rather than falling back to an empty glossary; `.typ` output mismatch against binary PDF/EPUB is blocked; `--dry-run` persists `.mmxlate/manifest.json` (`schema_version: 1.0`, `plan_hash`) and requires `--confirm-plan <hash>`; Android/Termux default output resolves to `/storage/emulated/0/Download/MMxlate translated documents` (overridable via `--output` or `MMXLATE_OUTPUT_DIR`).
+- **Read-Only `--intake` & Never-Lock Tone Confirmation (PR #2, `72129b0`):** Pure `--intake` (without `--dry-run`) is strictly read-only and never writes `.mmxlate/manifest.json`. Detected/default tones (including `academic_paper`) are suggestions only and never locked: agents must ask concise clarifying questions with options (`tone_confirmation`, `slots_ready=False`, exit `2`), and user custom `--tone` always wins. Ad-hoc direct in-chat book translation is forbidden, while the structured `batch-export` -> chunk translation -> `batch-import` workflow is sanctioned.
+- **Initial GitHub Release `v1.4.0` (`2026-12-31`):** Tagged as `v1.4.0` (next SemVer minor bump over `pyproject.toml` `1.3.0` from initial open-source commit `4897ff3`), capturing Stage 15, Stage 16, Sagar Core 4, isolated Hybrid Layout PoC (concept-only; production integration remains **not authorized**), PR #1, and PR #2.
