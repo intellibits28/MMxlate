@@ -10,25 +10,26 @@ This runbook defines the complete **v1.0 (Phases 1–5)** operational workflow f
 2. Confirm `workspace/progress/`, `workspace/temp/`, and `workspace/reports/` are writable.
 3. For scanned or mixed PDFs, verify local Tesseract (`tesseract --version` and `tesseract --list-langs` includes `eng`).
 4. Optional global plugin check: `agy plugin list` should show `agy-document-translator (enabled, 1.0.0)` so natural-language translation works from any directory.
-5. Never write output files over the original source document. Use a separate path such as `/storage/emulated/0/Documents/Translated/<stem>_mm.pdf`.
-6. **Mandatory Pre-Flight Dry-Run & HITL Confirmation Gate:** Always run `--dry-run` before extraction or translation to validate all 6 slots (`source_path`, `output_path` + `--output-format pdf|epub|typst`, `--pdf-mode text|ocr|auto`, `--scope`, `--collision resume|skip|overwrite`, `--glossary`) and persist `.mmxlate/manifest.json` (`plan_hash`). Proceed only after HITL confirmation (`--confirm-plan <hash>`). **Never** silently fall back to `full-book` on multi-chapter documents and **never** translate books directly in chat.
+5. Never write output files over the original source document. On Android/Termux, the default output directory is `"/storage/emulated/0/Download/MMxlate translated documents"` (e.g., `"/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf"`).
+6. **Mandatory Pre-Flight Intake, Tone Confirmation & HITL Dry-Run Gate:** Pure `--intake` (without `--dry-run`) is strictly read-only and does NOT write `.mmxlate/manifest.json`. Always run `--dry-run` (or `--dry-run --intake`) before extraction or translation to validate all slots (`source_path`, `output_path` + `--output-format pdf|epub|typst`, `--pdf-mode text|ocr|auto`, `--scope`, `--collision resume|skip|overwrite`, `--glossary`, and `--tone`) and persist `.mmxlate/manifest.json` (`plan_hash`). Detected/default tone (including `academic_paper`) is **a suggestion only, never locked**—user custom tone always wins; ask back concisely with options before `--confirm-plan <hash>`. **Never** silently fall back to `full-book` on multi-chapter documents and **never** perform ad-hoc direct in-chat book translation (always use the CLI pipeline or the sanctioned `batch-export` -> chunk translation -> `batch-import` workflow).
 
 ---
 
-## 1A. 6-Slot Intent & HITL Dry-Run Gate (`--dry-run` / `--confirm-plan`)
+## 1A. Pre-Flight Slot Check, Tone Gate & HITL Dry-Run (`--intake` / `--dry-run` / `--confirm-plan`)
 
-Every `scripts/translate_book.py` run (and `--intake` / `--dry-run` checks in `scripts/inspect_document.py` and `scripts/translate_document.py`) validates 6 required slots before touching SQLite or invoking any model:
+Every `scripts/translate_book.py` run (and `--intake` / `--dry-run` checks in `scripts/inspect_document.py` and `scripts/translate_document.py`) validates required slots before touching SQLite or invoking any model:
 1. **`source_path`**: Validates `.pdf`, `.epub`, or `.docx` readability; invokes `discover_documents()` disambiguation when missing or pointing to a directory.
-2. **`output_path` + `--output-format`**: Supports `pdf`, `epub`, and `typst` (`.typ`), refuses extension/format mismatches (e.g., `.typ` with `--output-format pdf`) and source-overwrite destinations.
+2. **`output_path` + `--output-format`**: Supports `pdf`, `epub`, and `typst` (`.typ`), refuses extension/format mismatches (e.g., `.typ` with `--output-format pdf`) and source-overwrite destinations. Default Android output dir: `/storage/emulated/0/Download/MMxlate translated documents`.
 3. **`--pdf-mode` (`text` | `ocr` | `auto`)**: Maps cleanly to parser `--ocr` (`off` | `force` | `auto`), surfaces warnings against `InspectionReport.ocr_dependent_pages`, and rejects conflicting `--pdf-mode` + `--ocr` flags.
 4. **`--scope` / `--chapter` / `--pages`**: Supports `all`, single chapter selectors, comma lists, or numeric ranges (`1-3`); rejects `--pages` vs `--chapter` conflicts and blocks multi-chapter documents without explicit scope (no silent `full-book` fallback).
 5. **`--collision` (`resume` | `skip` | `overwrite`)**: Checks both destination output and `workspace/progress/<doc_id>.db`; enforces `skip` cleanly before `os.replace`.
 6. **`--glossary`**: Raises `FileNotFoundError` when an explicit glossary path is missing and warns/suggests `config/glossary_fiction.json` when `detect_document_type()` reports `fiction_narrative`.
+7. **`--tone` (`tone_confirmation`)**: Auto-detected/default tone (including `academic_paper`) is only a suggestion (`slots_ready=False`, exit `2`) until confirmed (`--tone <preset>`) or overridden with custom tone text (e.g., `--tone "light self-study Burmese"`).
 
 Distinct gate exit codes:
 - `0`: Completed (or skipped cleanly under `--collision skip`).
-- `2`: Missing, invalid, conflicting, or ambiguous required slots (`EXIT_SLOTS_INCOMPLETE`).
-- `4`: Dry-run / all slots ready, awaiting HITL confirmation (`EXIT_AWAITING_CONFIRMATION`).
+- `2`: Missing, invalid, conflicting, or unconfirmed slots/tone (`EXIT_SLOTS_INCOMPLETE`).
+- `4`: Dry-run / all slots + tone ready, awaiting HITL confirmation (`EXIT_AWAITING_CONFIRMATION`).
 - `5`: `--confirm-plan <hash>` does not match current `.mmxlate/manifest.json` plan hash (`EXIT_PLAN_HASH_MISMATCH`).
 
 ---
@@ -90,12 +91,13 @@ If the selector is **ambiguous** or **not found**, all CLIs exit with code `2` a
 
 ### Chapter Mode (Standalone Burmese Chapter PDF)
 ```bash
-# 1. Dry-run gate
+# 1. Dry-run gate (after confirming tone/scope; omit --dry-run when using pure read-only --intake)
 python3 scripts/translate_book.py \
   --input "/path/to/book.{pdf,epub,docx}" \
   --mode chapter \
   --chapter 2 \
-  --output "/storage/emulated/0/Documents/Translated/book_ch002_mm.pdf" \
+  --tone default \
+  --output "/storage/emulated/0/Download/MMxlate translated documents/book_ch002_mm.pdf" \
   --collision resume \
   --adapter agy \
   --dry-run --json
@@ -105,7 +107,8 @@ python3 scripts/translate_book.py \
   --input "/path/to/book.{pdf,epub,docx}" \
   --mode chapter \
   --chapter 2 \
-  --output "/storage/emulated/0/Documents/Translated/book_ch002_mm.pdf" \
+  --tone default \
+  --output "/storage/emulated/0/Download/MMxlate translated documents/book_ch002_mm.pdf" \
   --collision resume \
   --adapter agy \
   --confirm-plan <plan_hash> \
@@ -120,9 +123,10 @@ python3 scripts/translate_book.py \
   --input "/path/to/book.{pdf,epub,docx}" \
   --mode full-book \
   --emit-chapters \
+  --tone "light self-study Burmese" \
   --pdf-mode auto \
   --collision resume \
-  --output "/storage/emulated/0/Documents/Translated/book_mm.pdf" \
+  --output "/storage/emulated/0/Download/MMxlate translated documents/book_mm.pdf" \
   --adapter agy \
   --dry-run --json
 
@@ -131,9 +135,10 @@ python3 scripts/translate_book.py \
   --input "/path/to/book.{pdf,epub,docx}" \
   --mode full-book \
   --emit-chapters \
+  --tone "light self-study Burmese" \
   --pdf-mode auto \
   --collision resume \
-  --output "/storage/emulated/0/Documents/Translated/book_mm.pdf" \
+  --output "/storage/emulated/0/Download/MMxlate translated documents/book_mm.pdf" \
   --adapter agy \
   --confirm-plan <plan_hash> \
   --json

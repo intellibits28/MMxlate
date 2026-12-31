@@ -198,6 +198,7 @@ class TestSixSlotIntakeValidation(unittest.TestCase):
                 source_path=str(src),
                 output_path=str(tmp_p / "out.typ"),
                 mode="full-book",
+                explicit_tone="default",
                 glossary_path=REPO_ROOT / "config" / "glossary.json",
             )
             self.assertTrue(plan_typ_ok["slots_ready"])
@@ -208,6 +209,7 @@ class TestSixSlotIntakeValidation(unittest.TestCase):
                 source_path=str(src),
                 output_path=str(tmp_p / "out.epub"),
                 mode="full-book",
+                explicit_tone="default",
                 glossary_path=REPO_ROOT / "config" / "glossary.json",
             )
             self.assertTrue(plan_epub_ok["slots_ready"])
@@ -326,6 +328,7 @@ class TestSixSlotIntakeValidation(unittest.TestCase):
                 inspection_report=report,
                 output_path=str(tmp_p / "out.pdf"),
                 scope="1-2",
+                explicit_tone="default",
                 glossary_path=REPO_ROOT / "config" / "glossary.json",
             )
             self.assertTrue(plan_range["slots_ready"])
@@ -364,6 +367,7 @@ class TestSixSlotIntakeValidation(unittest.TestCase):
                 workspace_dir=ws,
                 doc_id="doc_abc",
                 collision="resume",
+                explicit_tone="default",
                 glossary_path=REPO_ROOT / "config" / "glossary.json",
             )
             self.assertTrue(plan_res["slots_ready"])
@@ -394,6 +398,199 @@ class TestSixSlotIntakeValidation(unittest.TestCase):
             )
             self.assertTrue(plan["slots_ready"])
             self.assertTrue(any("glossary_fiction.json" in w for w in plan["warnings"]))
+
+    def test_tone_confirmation_gate_never_locks_academic_paper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            ws = tmp_p / "workspace"
+            manifest_path = tmp_p / ".mmxlate" / "manifest.json"
+            src = _make_pdf(
+                tmp_p / "matrix_calculus_paper.pdf",
+                [
+                    "The Matrix Calculus You Need For Deep Learning\n"
+                    "Abstract: We derive gradients using Theorem 1, Proof, Corollary, and arXiv References."
+                ],
+            )
+            out_typ = tmp_p / "matrix_mm.typ"
+            report = {
+                "source_path": str(src),
+                "source_format": "pdf",
+                "title": "The Matrix Calculus You Need For Deep Learning",
+                "page_count": 5,
+                "equation_count": 10,
+                "chapters": [
+                    {"chapter_id": "ch_001", "title": "Abstract", "start_page": 1, "end_page": 1},
+                    {"chapter_id": "ch_002", "title": "Introduction", "start_page": 2, "end_page": 3},
+                    {"chapter_id": "ch_003", "title": "References", "start_page": 4, "end_page": 5},
+                ],
+                "metadata": {
+                    "sample_text": "Abstract Theorem Proof Corollary Lemma arXiv References doi:10.1000/test"
+                },
+            }
+
+            # 1. Without explicit --tone, academic_paper is ONLY a suggestion -> slots_ready=False, exit 2
+            plan_unconfirmed = build_intake_plan(
+                source_path=str(src),
+                inspection_report=report,
+                output_path=str(out_typ),
+                mode="full-book",
+                glossary_path=REPO_ROOT / "config" / "glossary.json",
+            )
+            self.assertEqual(plan_unconfirmed["detected_document_type"]["doc_type"], "academic_paper")
+            self.assertEqual(plan_unconfirmed["resolved_tone"]["preset_id"], "academic_paper")
+            self.assertEqual(plan_unconfirmed["resolved_tone"]["source"], "auto_detected")
+            self.assertFalse(plan_unconfirmed["slots_ready"])
+            self.assertEqual(plan_unconfirmed["exit_code"], EXIT_SLOTS_INCOMPLETE)
+            tone_slot = plan_unconfirmed["slots"]["tone"]
+            self.assertEqual(tone_slot["status"], "ambiguous")
+            self.assertEqual(tone_slot["error"], "tone_confirmation_required")
+            self.assertEqual(tone_slot["suggested_tone"], "academic_paper")
+            self.assertFalse(tone_slot["locked"])
+            self.assertTrue(tone_slot["suggested_only"])
+            self.assertTrue(any(c["id"] == "tone_confirmation" for c in plan_unconfirmed["clarifications"]))
+
+            # 2. Custom tone always wins (e.g., light self-study Burmese for Matrix Calculus)
+            plan_custom = build_intake_plan(
+                source_path=str(src),
+                inspection_report=report,
+                output_path=str(out_typ),
+                mode="full-book",
+                explicit_tone="light self-study Burmese",
+                glossary_path=REPO_ROOT / "config" / "glossary.json",
+            )
+            self.assertTrue(plan_custom["slots_ready"])
+            self.assertEqual(plan_custom["exit_code"], EXIT_AWAITING_CONFIRMATION)
+            self.assertEqual(plan_custom["resolved_tone"]["source"], "explicit_custom")
+            self.assertIn("light self-study Burmese", plan_custom["resolved_tone"]["register"])
+            self.assertEqual(plan_custom["slots"]["tone"]["status"], "resolved")
+
+            # 3. CLI `--yes` without `--tone` MUST STILL stop with exit 2 (`tone_confirmation_required`)
+            p_yes_no_tone = _run_cli(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "translate_book.py"),
+                    "--input", str(src),
+                    "--mode", "full-book",
+                    "--output", str(out_typ),
+                    "--workspace", str(ws),
+                    "--manifest", str(manifest_path),
+                    "--yes",
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_yes_no_tone.returncode, EXIT_SLOTS_INCOMPLETE, p_yes_no_tone.stderr)
+            self.assertEqual(
+                json.loads(p_yes_no_tone.stdout)["slots"]["tone"]["error"],
+                "tone_confirmation_required",
+            )
+
+    def test_pure_intake_is_strictly_readonly_while_dry_run_intake_persists_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            ws = tmp_p / "workspace"
+            ws.mkdir(parents=True)
+            manifest_path = tmp_p / ".mmxlate" / "manifest.json"
+            src = _make_pdf(tmp_p / "sample_ro.pdf", ["Chapter 1\nSimple paragraph for read-only check."])
+            out_typ = tmp_p / "sample_ro_mm.typ"
+            cli_cmd = _make_mock_cli_translator(tmp_p / "mock_cli.py")
+
+            # 1. Pure `--intake` (without `--dry-run`) on inspect_document.py & translate_book.py writes NO manifest
+            p_insp_ro = _run_cli(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "inspect_document.py"),
+                    "--input", str(src),
+                    "--mode", "full-book",
+                    "--output", str(out_typ),
+                    "--tone", "default",
+                    "--workspace", str(ws),
+                    "--manifest", str(manifest_path),
+                    "--intake",
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_insp_ro.returncode, EXIT_AWAITING_CONFIRMATION, p_insp_ro.stderr)
+            self.assertFalse(json.loads(p_insp_ro.stdout)["intake_plan"]["manifest_written"])
+            self.assertFalse(manifest_path.exists())
+
+            p_tb_ro = _run_cli(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "translate_book.py"),
+                    "--input", str(src),
+                    "--mode", "full-book",
+                    "--output", str(out_typ),
+                    "--tone", "default",
+                    "--workspace", str(ws),
+                    "--manifest", str(manifest_path),
+                    "--intake",
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_tb_ro.returncode, EXIT_AWAITING_CONFIRMATION, p_tb_ro.stderr)
+            self.assertFalse(json.loads(p_tb_ro.stdout)["manifest_written"])
+            self.assertFalse(manifest_path.exists())
+            self.assertFalse(list((ws / "progress").glob("*.db")) if (ws / "progress").exists() else False)
+
+            # 2. `--dry-run --intake` DOES persist `.mmxlate/manifest.json` (schema_version 1.0)
+            p_tb_dry_intake = _run_cli(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "translate_book.py"),
+                    "--input", str(src),
+                    "--mode", "full-book",
+                    "--output", str(out_typ),
+                    "--tone", "default",
+                    "--workspace", str(ws),
+                    "--manifest", str(manifest_path),
+                    "--dry-run",
+                    "--intake",
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_tb_dry_intake.returncode, EXIT_AWAITING_CONFIRMATION, p_tb_dry_intake.stderr)
+            self.assertTrue(manifest_path.exists())
+            m_data = load_manifest(manifest_path)
+            self.assertEqual(m_data["schema_version"], "1.0")
+            plan_hash = json.loads(p_tb_dry_intake.stdout)["plan_hash"]
+
+            # 3. Execute to create DB, then verify translate_document.py --intake is also read-only
+            p_exec = _run_cli(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "translate_book.py"),
+                    "--input", str(src),
+                    "--mode", "full-book",
+                    "--output", str(out_typ),
+                    "--tone", "default",
+                    "--adapter", "cli",
+                    "--cli-cmd", cli_cmd,
+                    "--workspace", str(ws),
+                    "--manifest", str(manifest_path),
+                    "--confirm-plan", plan_hash,
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_exec.returncode, 0, p_exec.stderr)
+            db_path = json.loads(p_exec.stdout)["db_path"]
+
+            ro_manifest = tmp_p / ".mmxlate" / "td_ro_manifest.json"
+            p_td_ro = _run_cli(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "translate_document.py"),
+                    "--db", db_path,
+                    "--mode", "full-book",
+                    "--collision", "resume",
+                    "--tone", "default",
+                    "--manifest", str(ro_manifest),
+                    "--intake",
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_td_ro.returncode, EXIT_AWAITING_CONFIRMATION, p_td_ro.stderr)
+            self.assertFalse(json.loads(p_td_ro.stdout)["manifest_written"])
+            self.assertFalse(ro_manifest.exists())
 
 
 class TestExporterAtomicCollisionGuards(unittest.TestCase):

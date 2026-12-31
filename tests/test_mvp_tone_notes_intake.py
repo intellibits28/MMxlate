@@ -401,20 +401,33 @@ class TestIntakeAndTokenGuardrails(unittest.TestCase):
             doc.save(str(pdf_path))
             doc.close()
 
+            ws_ro = Path(tmp) / "ro_ws"
             proc = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "scripts" / "inspect_document.py"), "--input", str(pdf_path), "--intake", "--json"],
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "inspect_document.py"),
+                    "--input", str(pdf_path),
+                    "--workspace", str(ws_ro),
+                    "--intake",
+                    "--json",
+                ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, proc.stderr)
             out = json.loads(proc.stdout)
             plan = out["intake_plan"]
+            self.assertFalse(plan.get("manifest_written", False))
+            self.assertFalse((ws_ro / ".mmxlate" / "manifest.json").exists())
             ids = {c["id"] for c in plan["clarifications"]}
             self.assertIn("output_target", ids)
             self.assertIn("tone_confirmation", ids)
             self.assertIn("chapter_scope", ids)
             self.assertFalse(plan["ready"])
+            self.assertFalse(plan["slots_ready"])
             self.assertIn("tone", format_intake_prompt(plan).lower())
 
             # Providing explicit args reduces clarifications

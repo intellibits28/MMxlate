@@ -320,7 +320,7 @@ def main(argv: list[str] | None = None) -> int:
             manifest_path=args.manifest,
             repo_root=REPO_ROOT,
         )
-        if args.dry_run or args.manifest:
+        if args.dry_run:
             saved_m, run_id = save_manifest_run(
                 m_path,
                 plan=plan,
@@ -330,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             plan["manifest_path"] = str(saved_m)
             plan["run_id"] = run_id
+            plan["manifest_written"] = True
+        else:
+            plan["manifest_written"] = False
 
         if args.dry_run or (args.intake and not args.yes and not args.confirm_plan):
             if args.json_output:

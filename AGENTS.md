@@ -11,11 +11,11 @@ This file provides universal instructions for **any CLI coding or translation ag
 ## Non-Negotiable Rules
 
 1. **Follow [`STYLE.md`](STYLE.md) and [`config/glossary.json`](config/glossary.json).** Never modify `STYLE.md` unless explicitly requested by the user.
-2. **Never overwrite source files or live progress databases arbitrarily.** Output to a separate file (e.g. `<stem>_mm.pdf` or `$MMXLATE_OUTPUT_DIR/<stem>_mm.pdf`). When experimenting on an existing DB, copy it first.
+2. **Never overwrite source files or live progress databases arbitrarily.** Output to a separate file (e.g. `"/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf"` on Android/Termux, or `$MMXLATE_OUTPUT_DIR/<stem>_mm.pdf`). When experimenting on an existing DB, copy it first.
 3. **Myanmar Unicode only (zero Zawgyi).** Never emit Zawgyi encoding or orphan Myanmar combining marks.
 4. **Preserve protected tokens & notation.** Keep `[[IMATH_NNN]]`, `[[MATH_NNN]]`, and `[[CODE_NNN]]` tokens intact, and respect bold vectors vs. italic scalars. Never guess broken/garbled equations — record a Translation Note instead.
 5. **No fake completion.** Never claim a translation is complete until `scripts/validate_output.py` passes (`errors == 0`) AND rasterized output pages (`workspace/reports/<doc_id>_qa_pages/`) have been visually inspected.
-6. **Pre-Flight Dry-Run + HITL Confirmation Gate.** Always run `--dry-run` first to validate all 6 slots (`source_path`, `output_path`/`--output-format pdf|epub|typst`, `--pdf-mode text|ocr|auto`, `--scope`, `--collision resume|skip|overwrite`, `--glossary`) and persist `.mmxlate/manifest.json` (`plan_hash`), then wait for HITL confirmation (`--confirm-plan <hash>`) before extraction or translation. **Never** silently fall back to `full-book` on multi-chapter documents, and **never** perform direct in-chat book translation (always use the CLI pipeline or `batch-export`/`batch-import`).
+6. **Pre-Flight Intake, Tone Ask-Back & HITL Dry-Run Gate.** Pure `--intake` (without `--dry-run`) is strictly read-only and never writes `.mmxlate/manifest.json`. Always run `--dry-run` (or `--dry-run --intake`) to validate all slots (`source_path`, `output_path`/`--output-format pdf|epub|typst`, `--pdf-mode text|ocr|auto`, `--scope`, `--collision resume|skip|overwrite`, `--glossary`, and `--tone` confirmation) and persist `.mmxlate/manifest.json` (`plan_hash`), then ask concise clarifying questions with options (including `tone_confirmation` — detected/default tone such as `academic_paper` is a suggestion only, never locked; custom `--tone` always wins) and wait for HITL confirmation (`--confirm-plan <hash>`) before extraction or translation. **Never** silently fall back to `full-book` on multi-chapter documents, and **never** perform ad-hoc direct in-chat book translation (always use the CLI pipeline or the sanctioned `batch-export` -> chunk translation -> `batch-import` workflow).
 
 ## Standard 5-Step Pipeline (Relative Paths)
 
@@ -23,9 +23,9 @@ This file provides universal instructions for **any CLI coding or translation ag
 # 0. Verify environment, fonts, Typst, and CLI tools
 python3 scripts/doctor.py
 
-# 1. Inspect source document & run 6-slot pre-flight dry-run gate (.mmxlate/manifest.json)
-python3 scripts/inspect_document.py --input "<source_file>" --intake --dry-run --json
-python3 scripts/translate_book.py --input "<source_file>" --mode full-book --output "<output_mm.pdf>" --collision resume --dry-run --json
+# 1. Read-only intake preview (no manifest write) -> ask user back for tone/scope/output, then run --dry-run gate (.mmxlate/manifest.json)
+python3 scripts/inspect_document.py --input "<source_file>" --intake --json
+python3 scripts/translate_book.py --input "<source_file>" --mode full-book --tone default --output "/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf" --collision resume --dry-run --json
 
 # 2. Extract DocumentIR + SQLite resumable state (or run translate_book.py --confirm-plan <plan_hash>)
 python3 scripts/extract_content.py --input "<source_file>" --json

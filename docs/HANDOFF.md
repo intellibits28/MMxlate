@@ -12,13 +12,18 @@ Operational starting guide for developers and CLI coding agents working in `/dat
    # Lightweight check without optional external binaries:
    python3 scripts/doctor.py --check-python-only
    ```
-2. **Standard 5-Step Production Pipeline:**
+2. **Standard Pre-Flight Gate + 5-Step Production Pipeline:**
    ```bash
-   python3 scripts/inspect_document.py --input "<source.{pdf,epub,docx}>" --json
+   # Read-only intake preview (no manifest write; exit 2 if slots/tone need confirmation)
+   python3 scripts/inspect_document.py --input "<source.{pdf,epub,docx}>" --intake --json
+   # Dry-run gate (persists .mmxlate/manifest.json; exit 4 -> pass --confirm-plan <plan_hash>)
+   python3 scripts/translate_book.py --input "<source.{pdf,epub,docx}>" --mode full-book --tone default --collision resume --output "/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf" --dry-run --json
+
+   # Or modular 5-step pipeline:
    python3 scripts/extract_content.py --input "<source.{pdf,epub,docx}>" --json
    python3 scripts/translate_document.py --db "workspace/progress/<doc_id>.db" --adapter claude --json
-   python3 scripts/rebuild_pdf.py --db "workspace/progress/<doc_id>.db" --output "<output_mm.pdf>" --mode full-book --json
-   python3 scripts/validate_output.py --db "workspace/progress/<doc_id>.db" --pdf "<output_mm.pdf>" --glossary config/glossary.json --json
+   python3 scripts/rebuild_pdf.py --db "workspace/progress/<doc_id>.db" --output "/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf" --mode full-book --json
+   python3 scripts/validate_output.py --db "workspace/progress/<doc_id>.db" --pdf "/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf" --glossary config/glossary.json --json
    ```
 
 ---
@@ -45,6 +50,7 @@ Run from repository root (`/data/data/com.termux/files/home/play-ground/xlate`):
 ```bash
 # 1. Production core + Stage 15/16 + Style Profiles regression suite
 python3 -m unittest \
+  tests/test_cli_intent_slot_gate.py \
   tests/test_style_profiles.py \
   tests/test_mvp_tone_notes_intake.py \
   tests/test_cross_platform_and_adapters.py \
