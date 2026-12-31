@@ -24,12 +24,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from engine.cache_guard import (
+    archive_progress_db,
+    compare_cache_fingerprints,
+    compute_block_map_hash,
+    compute_current_fingerprint,
+    get_current_extractor_version,
+    inspect_existing_db_state,
+    normalize_extractor_version,
+    reset_progress_db,
+)
 from engine.context_manager import DEFAULT_STYLE_PATH
 from engine.intake import (
     EXIT_AWAITING_CONFIRMATION,
     EXIT_SLOTS_INCOMPLETE,
     build_intake_plan,
     format_intake_prompt,
+    load_manifest,
     resolve_manifest_path,
     save_manifest_run,
     verify_plan_confirmation,
@@ -140,6 +151,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("resume", "skip", "overwrite"),
         default=None,
         help="Collision policy when output file or progress DB already exists (`resume`, `skip`, `overwrite`).",
+    )
+    parser.add_argument(
+        "--cache-action",
+        choices=("continue", "archive-and-fresh", "reset"),
+        default=None,
+        help="Explicit cache action when an existing progress DB is present (`continue` on exact match only, `archive-and-fresh`, or `reset`).",
     )
     parser.add_argument(
         "--adapter",
@@ -444,6 +461,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             pages=args.pages,
             collision=args.collision,
+            cache_action=args.cache_action,
             glossary_path=args.glossary,
             override_glossary_path=args.override_glossary,
             workspace_dir=workspace,
@@ -451,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
             doc_id=args.doc_id,
             adapter=args.adapter,
             require_output=True,
+            manifest_path=manifest_path,
         )
         output_candidate = (prelim_plan.get("proposed_defaults") or {}).get("output_path")
 
@@ -473,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         scope=args.scope,
         pages=args.pages,
         collision=args.collision,
+        cache_action=args.cache_action,
         glossary_path=args.glossary,
         override_glossary_path=args.override_glossary,
         workspace_dir=workspace,
@@ -480,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         doc_id=args.doc_id,
         adapter=args.adapter,
         require_output=(args.adapter != "batch-export"),
+        manifest_path=manifest_path,
     )
 
     is_pure_intake = bool(args.intake and not args.dry_run and not args.yes and not args.confirm_plan)
@@ -586,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
     effective_output_format: str = str(slots["output_path"].get("output_format") or "pdf")
     effective_ocr_mode: str = str(slots["pdf_mode"].get("parser_ocr_mode") or "auto")
     effective_collision: str = str(slots["collision"].get("value") or "resume")
+    effective_cache_action: str | None = slots["collision"].get("cache_action")
     matched_chapter_ids: list[str] = list(slots["scope"].get("chapter_ids") or [])
     scope_effective_mode = str(slots["scope"].get("effective_mode") or "")
     mode = "chapter" if scope_effective_mode == "chapter" else "full-book"
@@ -629,11 +651,68 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Skipped existing output ({effective_collision}): {effective_output_path}")
         return 0
 
+    archived_record: dict[str, Any] | None = None
+    candidate_db_for_action: Path | None = (
+        Path(args.db).expanduser().resolve()
+        if args.db
+        else (
+            Path(intake_plan["db_path"]).expanduser().resolve()
+            if intake_plan.get("db_path")
+            else None
+        )
+    )
+    if (
+        effective_cache_action in {"archive-and-fresh", "reset"}
+        and not args.input
+        and candidate_db_for_action is not None
+        and candidate_db_for_action.exists()
+    ):
+        err_msg = f"`--cache-action {effective_cache_action}` requires `--input <source>` to rebuild a fresh progress DB."
+        if args.json:
+            print(json.dumps({**intake_plan, "status": "input_required_for_fresh_cache", "error": err_msg}, indent=2, ensure_ascii=False))
+        else:
+            print(f"ERROR: {err_msg}", file=sys.stderr)
+        return EXIT_SLOTS_INCOMPLETE
+
+    if (
+        effective_cache_action == "archive-and-fresh"
+        and args.input
+        and candidate_db_for_action is not None
+        and candidate_db_for_action.exists()
+    ):
+        archived_record = archive_progress_db(
+            candidate_db_for_action,
+            archive_dir=saved_manifest.parent / "archive",
+            doc_id=intake_plan.get("doc_id"),
+            fingerprint=(intake_plan.get("cache_fingerprint") or {}).get("stored"),
+            reason="archive-and-fresh",
+        )
+        save_manifest_run(
+            saved_manifest,
+            plan=intake_plan,
+            status="archived_db",
+            run_id=run_id,
+            db_path=candidate_db_for_action,
+            doc_id=intake_plan.get("doc_id"),
+            confirmed=True,
+            confirmed_by=auth["confirmed_by"],
+            archive_record=archived_record,
+        )
+    elif (
+        effective_cache_action == "reset"
+        and args.input
+        and candidate_db_for_action is not None
+        and candidate_db_for_action.exists()
+    ):
+        reset_progress_db(candidate_db_for_action)
+
     reports_dir.mkdir(parents=True, exist_ok=True)
     upsert_info: dict[str, Any] = {}
     chapter_detection: dict[str, Any] = {}
     ocr_summary: dict[str, Any] | None = None
     source_sha256 = ""
+    extracted_block_map_hash = ""
+    extracted_extractor_version = ""
 
     # Step 1: Inspect & streaming extract (if --input provided; supports .pdf, .epub, .docx)
     if args.input:
@@ -661,6 +740,11 @@ def main(argv: list[str] | None = None) -> int:
         source_sha256 = ir.source_sha256
         chapter_detection = ir.metadata.get("chapter_detection", {})
         ocr_summary = ir.metadata.get("ocr_summary")
+        extracted_block_map_hash = compute_block_map_hash(ir.blocks)
+        extracted_extractor_version = (
+            normalize_extractor_version((ir.metadata or {}).get("parser_version"), ir.source_format)
+            or get_current_extractor_version(ir.source_format)
+        )
 
         ir_json_path = workspace / "temp" / ir.doc_id / "document_ir.json"
         ir_json_path.parent.mkdir(parents=True, exist_ok=True)
@@ -673,6 +757,56 @@ def main(argv: list[str] | None = None) -> int:
             progress_dir = workspace / "progress"
             progress_dir.mkdir(parents=True, exist_ok=True)
             db_path = progress_dir / f"{ir.doc_id}.db"
+
+        if (
+            db_path.exists()
+            and effective_collision == "resume"
+            and effective_cache_action not in {"archive-and-fresh", "reset"}
+        ):
+            live_fp = compute_current_fingerprint(
+                source_sha256=ir.source_sha256,
+                source_format=ir.source_format,
+                glossary_path=glossary_path,
+                override_glossary_path=override_glossary_path,
+                tone_profile=intake_plan.get("resolved_tone"),
+                block_map_hash=extracted_block_map_hash,
+                extractor_version=extracted_extractor_version,
+            )
+            existing_db_state = inspect_existing_db_state(
+                db_path,
+                manifest_data=load_manifest(saved_manifest),
+                doc_id=ir.doc_id,
+            )
+            live_cmp = compare_cache_fingerprints(live_fp, existing_db_state)
+            if live_cmp["has_existing_state"] and not live_cmp["exact_match"]:
+                save_manifest_run(
+                    saved_manifest,
+                    plan=intake_plan,
+                    status="cache_fingerprint_mismatch",
+                    run_id=run_id,
+                    db_path=db_path,
+                    doc_id=ir.doc_id,
+                )
+                mismatch_payload = {
+                    **intake_plan,
+                    "status": "cache_fingerprint_mismatch",
+                    "gate_status": "slots_incomplete",
+                    "exit_code": EXIT_SLOTS_INCOMPLETE,
+                    "cache_fingerprint": live_cmp,
+                    "choices": ["archive-and-fresh", "reset"],
+                    "manifest_path": str(saved_manifest),
+                    "run_id": run_id,
+                }
+                if args.json:
+                    print(json.dumps(mismatch_payload, indent=2, ensure_ascii=False))
+                else:
+                    print(
+                        "ERROR: Silent `--collision resume` blocked after extraction: "
+                        f"fingerprint mismatch on {live_cmp['mismatched_fields']}. "
+                        "Choose `--cache-action archive-and-fresh` or `--cache-action reset`.",
+                        file=sys.stderr,
+                    )
+                return EXIT_SLOTS_INCOMPLETE
 
         style_sha = compute_sha256(style_path) if style_path.exists() else ""
         extraction_notes = analyze_extraction_uncertainty(ir)
@@ -700,8 +834,14 @@ def main(argv: list[str] | None = None) -> int:
             meta = store.get_project_meta()
             source_sha256 = str(meta.get("source_sha256", ""))
             chapter_detection = meta.get("chapter_detection") or {}
-            loaded_meta = store.load_document().metadata or {}
+            loaded_doc = store.load_document()
+            loaded_meta = loaded_doc.metadata or {}
             ocr_summary = loaded_meta.get("ocr_summary")
+            extracted_block_map_hash = compute_block_map_hash(loaded_doc.blocks)
+            extracted_extractor_version = (
+                normalize_extractor_version(loaded_meta.get("parser_version"), loaded_doc.source_format)
+                or get_current_extractor_version(loaded_doc.source_format)
+            )
 
     # Step 2: Resolve chapter selector(s) in SQLite StateStore
     resolved_chapter_id: str | None = None
@@ -816,6 +956,16 @@ def main(argv: list[str] | None = None) -> int:
         upsert_info.get("invalidated_blocks", 0)
     )
     resolved_doc_id = str(t_dict.get("doc_id") or intake_plan.get("doc_id") or "")
+    run_fingerprint = compute_current_fingerprint(
+        source_sha256=source_sha256,
+        source_format=intake_plan.get("source_format"),
+        glossary_path=glossary_path,
+        override_glossary_path=override_glossary_path,
+        glossary_hash=str(t_dict.get("glossary_sha256") or "") or None,
+        tone_profile=t_dict.get("tone_profile") or intake_plan.get("resolved_tone"),
+        block_map_hash=extracted_block_map_hash or None,
+        extractor_version=extracted_extractor_version or None,
+    )
 
     # For batch-export, stop after exporting prompts (no output rebuild yet)
     if args.adapter == "batch-export":
@@ -828,6 +978,9 @@ def main(argv: list[str] | None = None) -> int:
             doc_id=resolved_doc_id,
             confirmed=True,
             confirmed_by=auth["confirmed_by"],
+            fingerprint=run_fingerprint,
+            lifecycle_state="batch_exported",
+            archive_record=archived_record,
         )
         result_payload = {
             "status": "batch_exported",
@@ -843,6 +996,8 @@ def main(argv: list[str] | None = None) -> int:
             "source_sha256": source_sha256,
             "ocr_summary": ocr_summary,
             "translation": t_dict,
+            "cache_action": effective_cache_action,
+            "archived_db": archived_record["archived_db_path"] if archived_record else None,
             "plan_hash": intake_plan.get("plan_hash"),
             "manifest_path": str(saved_manifest),
             "run_id": run_id,
@@ -900,6 +1055,8 @@ def main(argv: list[str] | None = None) -> int:
             doc_id=ir.doc_id,
             confirmed=True,
             confirmed_by=auth["confirmed_by"],
+            fingerprint=run_fingerprint,
+            lifecycle_state=final_status,
         )
         result_payload = {
             "status": final_status,
@@ -1013,6 +1170,8 @@ def main(argv: list[str] | None = None) -> int:
             confirmed=True,
             confirmed_by=auth["confirmed_by"],
             output_sha256=export_res.sha256,
+            fingerprint=run_fingerprint,
+            lifecycle_state="typst_exported",
         )
         typst_payload = {
             "status": "typst_exported",
@@ -1024,6 +1183,8 @@ def main(argv: list[str] | None = None) -> int:
             "output_format": "typst",
             "output_sha256": export_res.sha256,
             "collision": effective_collision,
+            "cache_action": effective_cache_action,
+            "archived_db": archived_record["archived_db_path"] if archived_record else None,
             "delivery_action": export_res.delivery_action,
             "blocks_rendered": export_res.blocks_rendered,
             "plan_hash": intake_plan.get("plan_hash"),
@@ -1086,6 +1247,8 @@ def main(argv: list[str] | None = None) -> int:
         confirmed=True,
         confirmed_by=auth["confirmed_by"],
         output_sha256=export_res.sha256,
+        fingerprint=run_fingerprint,
+        lifecycle_state="qa_passed" if final_val_status in {"passed", "warning"} else "exported",
     )
 
     # Step 6: Structured final metrics
@@ -1095,6 +1258,8 @@ def main(argv: list[str] | None = None) -> int:
         "scope": scope_label,
         "doc_id": ir.doc_id,
         "db_path": str(db_path),
+        "cache_action": effective_cache_action,
+        "archived_db": archived_record["archived_db_path"] if archived_record else None,
         "chapters_total": chapters_total,
         "chapters_requested": t_dict.get("chapters_requested", []),
         "chapters_reused": t_dict.get("chapters_reused", []),

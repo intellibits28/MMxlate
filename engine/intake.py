@@ -11,6 +11,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from engine.cache_guard import (
+    SUPPORTED_CACHE_ACTIONS,
+    compare_cache_fingerprints,
+    compute_block_map_hash,
+    compute_current_fingerprint,
+    inspect_existing_db_state,
+)
 from engine.glossary import DEFAULT_GLOSSARY_PATH, check_glossary_domain_alignment
 from engine.tone import (
     detect_document_type,
@@ -852,24 +859,13 @@ def resolve_collision_slot(
     doc_id: Optional[str] = None,
     source_path: Optional[str] = None,
     source_sha256: Optional[str] = None,
+    cache_action: Optional[str] = None,
+    cache_comparison: Optional[Mapping[str, Any]] = None,
+    archive_dir: Optional[str | Path] = None,
 ) -> dict[str, Any]:
-    """Validate and resolve collision policy (`resume`, `skip`, `overwrite`) on output & progress DB."""
+    """Validate collision policy (`resume`, `skip`, `overwrite`) and cache-action gate."""
     clean_collision = (collision or "").strip().lower() or None
-    if clean_collision is not None and clean_collision not in SUPPORTED_COLLISION_POLICIES:
-        return {
-            "status": "invalid",
-            "value": clean_collision,
-            "has_collision": False,
-            "collision_targets": [],
-            "output_exists": False,
-            "db_exists": False,
-            "db_path": db_path,
-            "error": "invalid_collision_policy",
-            "message": (
-                f"Unsupported --collision {clean_collision!r}. "
-                f"Supported: {', '.join(SUPPORTED_COLLISION_POLICIES)}"
-            ),
-        }
+    clean_cache_action = (cache_action or "").strip().lower() or None
 
     candidate_db: Optional[Path] = None
     if db_path:
@@ -878,6 +874,11 @@ def resolve_collision_slot(
         eff_doc_id = doc_id or make_doc_id(source_path, source_sha256)
         candidate_db = Path(workspace_dir).expanduser().resolve() / "progress" / f"{eff_doc_id}.db"
 
+    eff_archive_dir = (
+        str(Path(archive_dir).expanduser().resolve())
+        if archive_dir
+        else None
+    )
     output_exists = bool(output_path and Path(output_path).expanduser().exists())
     db_exists = bool(candidate_db and candidate_db.exists())
     collision_targets: list[str] = []
@@ -887,44 +888,206 @@ def resolve_collision_slot(
         collision_targets.append("progress_db")
     has_collision = bool(collision_targets)
 
-    if clean_collision is not None:
+    cmp_data = dict(cache_comparison) if isinstance(cache_comparison, Mapping) else {}
+    has_fp_state = bool(db_exists and cmp_data.get("has_existing_state"))
+    exact_match = bool(cmp_data.get("exact_match")) if has_fp_state else True
+    mismatched_fields = list(cmp_data.get("mismatched_fields") or [])
+    post_export_or_qa = bool(cmp_data.get("post_export_or_qa", False))
+
+    if clean_cache_action is not None and clean_cache_action not in SUPPORTED_CACHE_ACTIONS:
         return {
-            "status": "resolved",
+            "status": "invalid",
             "value": clean_collision,
+            "cache_action": clean_cache_action,
             "has_collision": has_collision,
             "collision_targets": collision_targets,
             "output_exists": output_exists,
             "db_exists": db_exists,
             "db_path": str(candidate_db) if candidate_db else None,
+            "archive_dir": eff_archive_dir,
+            "post_export_or_qa": post_export_or_qa,
+            "cache_fingerprint": cmp_data or None,
+            "choices": list(SUPPORTED_CACHE_ACTIONS),
+            "error": "invalid_cache_action",
+            "message": (
+                f"Unsupported --cache-action {clean_cache_action!r}. "
+                f"Supported: {', '.join(SUPPORTED_CACHE_ACTIONS)}"
+            ),
+        }
+
+    if clean_collision is not None and clean_collision not in SUPPORTED_COLLISION_POLICIES:
+        return {
+            "status": "invalid",
+            "value": clean_collision,
+            "cache_action": clean_cache_action,
+            "has_collision": False,
+            "collision_targets": [],
+            "output_exists": False,
+            "db_exists": False,
+            "db_path": db_path,
+            "archive_dir": eff_archive_dir,
+            "post_export_or_qa": False,
+            "cache_fingerprint": None,
+            "error": "invalid_collision_policy",
+            "message": (
+                f"Unsupported --collision {clean_collision!r}. "
+                f"Supported: {', '.join(SUPPORTED_COLLISION_POLICIES)}"
+            ),
+        }
+
+    if clean_collision is not None:
+        # Fingerprint guard for `--collision resume` when an existing SQLite/sidecar DB exists
+        if clean_collision == "resume" and has_fp_state:
+            if not exact_match:
+                mismatch_str = ", ".join(mismatched_fields) if mismatched_fields else "unknown"
+                if clean_cache_action == "continue":
+                    return {
+                        "status": "invalid",
+                        "value": clean_collision,
+                        "cache_action": clean_cache_action,
+                        "has_collision": has_collision,
+                        "collision_targets": collision_targets,
+                        "output_exists": output_exists,
+                        "db_exists": db_exists,
+                        "db_path": str(candidate_db) if candidate_db else None,
+                        "archive_dir": eff_archive_dir,
+                        "post_export_or_qa": post_export_or_qa,
+                        "cache_fingerprint": cmp_data,
+                        "choices": ["archive-and-fresh", "reset"],
+                        "error": "cache_continue_requires_exact_fingerprint_match",
+                        "message": (
+                            f"`--cache-action continue` requires an exact 5-part fingerprint match, "
+                            f"but existing DB mismatches on [{mismatch_str}]. "
+                            "Choose `--cache-action archive-and-fresh` (archives old DB to `.mmxlate/archive/`) "
+                            "or `--cache-action reset`."
+                        ),
+                    }
+                if clean_cache_action is None:
+                    return {
+                        "status": "ambiguous",
+                        "value": clean_collision,
+                        "cache_action": None,
+                        "has_collision": has_collision,
+                        "collision_targets": collision_targets,
+                        "output_exists": output_exists,
+                        "db_exists": db_exists,
+                        "db_path": str(candidate_db) if candidate_db else None,
+                        "archive_dir": eff_archive_dir,
+                        "post_export_or_qa": post_export_or_qa,
+                        "cache_fingerprint": cmp_data,
+                        "choices": ["archive-and-fresh", "reset"],
+                        "error": "cache_fingerprint_mismatch",
+                        "message": (
+                            f"Silent `--collision resume` blocked: existing progress DB fingerprint mismatches "
+                            f"on [{mismatch_str}]"
+                            + (" (post-export/QA DB detected)" if post_export_or_qa else "")
+                            + ". Choose `--cache-action archive-and-fresh` or `--cache-action reset`."
+                        ),
+                    }
+                # Explicit `archive-and-fresh` or `reset` resolves the mismatch gate cleanly
+                return {
+                    "status": "resolved",
+                    "value": clean_collision,
+                    "cache_action": clean_cache_action,
+                    "has_collision": has_collision,
+                    "collision_targets": collision_targets,
+                    "output_exists": output_exists,
+                    "db_exists": db_exists,
+                    "db_path": str(candidate_db) if candidate_db else None,
+                    "archive_dir": eff_archive_dir,
+                    "post_export_or_qa": post_export_or_qa,
+                    "cache_fingerprint": cmp_data,
+                    "error": None,
+                    "message": (
+                        f"Collision policy: resume with `--cache-action {clean_cache_action}` "
+                        f"(resolves fingerprint mismatch on [{mismatch_str}])."
+                    ),
+                }
+
+            # Exact fingerprint match with existing DB state
+            eff_action = clean_cache_action or "continue"
+            ask_back_rec = bool(post_export_or_qa and clean_cache_action is None)
+            return {
+                "status": "resolved",
+                "value": clean_collision,
+                "cache_action": eff_action,
+                "has_collision": has_collision,
+                "collision_targets": collision_targets,
+                "output_exists": output_exists,
+                "db_exists": db_exists,
+                "db_path": str(candidate_db) if candidate_db else None,
+                "archive_dir": eff_archive_dir,
+                "post_export_or_qa": post_export_or_qa,
+                "ask_back_recommended": ask_back_rec,
+                "cache_fingerprint": cmp_data,
+                "error": None,
+                "message": (
+                    f"Collision policy: {clean_collision} "
+                    f"(fingerprint exact match; cache_action={eff_action}"
+                    + ("; post-export/QA DB — confirm reuse vs archive-and-fresh" if ask_back_rec else "")
+                    + ")"
+                ),
+            }
+
+        eff_other_action = clean_cache_action or (
+            "reset" if (clean_collision == "overwrite" and db_exists) else None
+        )
+        return {
+            "status": "resolved",
+            "value": clean_collision,
+            "cache_action": eff_other_action,
+            "has_collision": has_collision,
+            "collision_targets": collision_targets,
+            "output_exists": output_exists,
+            "db_exists": db_exists,
+            "db_path": str(candidate_db) if candidate_db else None,
+            "archive_dir": eff_archive_dir,
+            "post_export_or_qa": post_export_or_qa,
+            "cache_fingerprint": cmp_data or None,
             "error": None,
-            "message": f"Collision policy: {clean_collision}",
+            "message": f"Collision policy: {clean_collision}"
+            + (f" (cache_action={eff_other_action})" if eff_other_action else ""),
         }
 
     if has_collision:
         return {
             "status": "ambiguous",
             "value": None,
+            "cache_action": clean_cache_action,
             "has_collision": True,
             "collision_targets": collision_targets,
             "output_exists": output_exists,
             "db_exists": db_exists,
             "db_path": str(candidate_db) if candidate_db else None,
+            "archive_dir": eff_archive_dir,
+            "post_export_or_qa": post_export_or_qa,
+            "cache_fingerprint": cmp_data or None,
             "choices": list(SUPPORTED_COLLISION_POLICIES),
             "error": "collision_policy_required",
             "message": (
                 f"Existing artifact(s) found ({', '.join(collision_targets)}). "
-                "Specify `--collision resume|skip|overwrite`."
+                "Specify `--collision resume|skip|overwrite`"
+                + (
+                    f" (progress DB fingerprint mismatches on [{', '.join(mismatched_fields)}]; "
+                    "pass `--cache-action archive-and-fresh|reset` if resuming)."
+                    if has_fp_state and not exact_match
+                    else "."
+                )
             ),
         }
 
     return {
         "status": "resolved",
         "value": "resume",
+        "cache_action": clean_cache_action,
         "has_collision": False,
         "collision_targets": [],
         "output_exists": False,
         "db_exists": False,
         "db_path": str(candidate_db) if candidate_db else None,
+        "archive_dir": eff_archive_dir,
+        "post_export_or_qa": False,
+        "cache_fingerprint": None,
         "error": None,
         "message": "No existing output or progress DB collision (default: resume).",
     }
@@ -1049,6 +1212,7 @@ def compute_plan_hash(plan_payload: Mapping[str, Any]) -> str:
             "chapter_ids": (slots.get("scope") or {}).get("chapter_ids") or [],
             "pages": (slots.get("scope") or {}).get("pages"),
             "collision": (slots.get("collision") or {}).get("value"),
+            "cache_action": (slots.get("collision") or {}).get("cache_action"),
             "glossary_path": (slots.get("glossary_path") or {}).get("value"),
             "override_glossary_path": (slots.get("glossary_path") or {}).get("override_glossary_path"),
         },
@@ -1077,6 +1241,7 @@ def build_intake_plan(
     scope: Optional[str] = None,
     pages: Optional[str] = None,
     collision: Optional[str] = None,
+    cache_action: Optional[str] = None,
     glossary_path: Optional[str | Path] = None,
     override_glossary_path: Optional[str | Path] = None,
     workspace_dir: Optional[str | Path] = None,
@@ -1086,6 +1251,9 @@ def build_intake_plan(
     discover_query: Optional[str] = None,
     search_dirs: Optional[list[str | Path]] = None,
     require_output: bool = True,
+    manifest_path: Optional[str | Path] = None,
+    block_map_hash: Optional[str] = None,
+    extractor_version: Optional[str] = None,
 ) -> dict[str, Any]:
     """Validate all 6 slots & tone settings and return a structured HITL intake plan."""
     report = dict(inspection_report or {})
@@ -1151,16 +1319,6 @@ def build_intake_plan(
         inspection_report=report,
     )
 
-    collision_slot = resolve_collision_slot(
-        collision,
-        output_path=output_slot.get("output_path"),
-        db_path=str(db_path) if db_path else None,
-        workspace_dir=workspace_dir,
-        doc_id=effective_doc_id,
-        source_path=resolved_src or None,
-        source_sha256=source_sha256 or None,
-    )
-
     glossary_slot = resolve_glossary_slot(
         glossary_path,
         override_glossary_path=override_glossary_path,
@@ -1169,6 +1327,73 @@ def build_intake_plan(
     )
 
     tone_slot = resolve_tone_slot(tone_profile, detected)
+
+    eff_manifest_path: Optional[Path] = (
+        Path(manifest_path).expanduser().resolve()
+        if manifest_path
+        else (resolve_manifest_path(workspace=workspace_dir) if workspace_dir else None)
+    )
+    existing_manifest_data: Optional[dict[str, Any]] = None
+    if eff_manifest_path is not None and eff_manifest_path.exists():
+        try:
+            existing_manifest_data = load_manifest(eff_manifest_path)
+        except Exception:
+            existing_manifest_data = None
+
+    archive_dir_path: Optional[Path] = (
+        eff_manifest_path.parent / "archive"
+        if eff_manifest_path is not None
+        else (
+            resolve_manifest_path(workspace=workspace_dir).parent / "archive"
+            if workspace_dir
+            else None
+        )
+    )
+    candidate_db_for_fp: Optional[Path] = None
+    if db_path:
+        candidate_db_for_fp = Path(db_path).expanduser().resolve()
+    elif workspace_dir and (effective_doc_id or (resolved_src and source_sha256)):
+        fp_doc_id = effective_doc_id or make_doc_id(resolved_src, source_sha256)
+        candidate_db_for_fp = (
+            Path(workspace_dir).expanduser().resolve() / "progress" / f"{fp_doc_id}.db"
+        )
+
+    ir_blocks = getattr(ir, "blocks", None) if ir is not None else None
+    current_fingerprint = compute_current_fingerprint(
+        source_sha256=source_sha256 or None,
+        source_format=source_format,
+        glossary_path=glossary_slot.get("value") or glossary_path,
+        override_glossary_path=(
+            glossary_slot.get("override_glossary_path") or override_glossary_path
+        ),
+        tone_profile=tone_profile,
+        blocks=ir_blocks if block_map_hash is None else None,
+        block_map_hash=block_map_hash,
+        extractor_version=extractor_version,
+    )
+    cache_comparison: Optional[dict[str, Any]] = None
+    if candidate_db_for_fp is not None and candidate_db_for_fp.exists():
+        existing_db_state = inspect_existing_db_state(
+            candidate_db_for_fp,
+            manifest_data=existing_manifest_data,
+            doc_id=effective_doc_id,
+        )
+        cache_comparison = compare_cache_fingerprints(
+            current_fingerprint, existing_db_state
+        )
+
+    collision_slot = resolve_collision_slot(
+        collision,
+        output_path=output_slot.get("output_path"),
+        db_path=str(db_path) if db_path else None,
+        workspace_dir=workspace_dir,
+        doc_id=effective_doc_id,
+        source_path=resolved_src or None,
+        source_sha256=source_sha256 or None,
+        cache_action=cache_action,
+        cache_comparison=cache_comparison,
+        archive_dir=archive_dir_path,
+    )
 
     slots: dict[str, dict[str, Any]] = {
         "source_path": source_slot,
@@ -1195,6 +1420,12 @@ def build_intake_plan(
     warnings: list[str] = list(pdf_mode_slot.get("warnings") or [])
     if isinstance(glossary_slot.get("warning"), dict):
         warnings.append(str(glossary_slot["warning"].get("message") or ""))
+    if collision_slot.get("ask_back_recommended"):
+        warnings.append(
+            "Existing progress DB reflects a completed export/QA run. "
+            "Ask user to confirm `--cache-action continue` (exact fingerprint match only), "
+            "`archive-and-fresh` (.mmxlate/archive/), or `reset`."
+        )
 
     clarifications: list[dict[str, Any]] = []
 
@@ -1307,15 +1538,34 @@ def build_intake_plan(
             )
 
     if collision_slot.get("status") != "resolved":
-        clarifications.append(
-            {
-                "id": "collision_policy",
-                "reason": collision_slot.get("error") or "collision_policy_required",
-                "question": collision_slot.get("message"),
-                "targets": collision_slot.get("collision_targets") or [],
-                "choices": list(SUPPORTED_COLLISION_POLICIES),
-            }
-        )
+        col_err = collision_slot.get("error") or "collision_policy_required"
+        if col_err in {
+            "cache_fingerprint_mismatch",
+            "cache_continue_requires_exact_fingerprint_match",
+            "invalid_cache_action",
+        }:
+            fp_info = collision_slot.get("cache_fingerprint") or {}
+            clarifications.append(
+                {
+                    "id": "cache_action",
+                    "reason": col_err,
+                    "question": collision_slot.get("message"),
+                    "mismatched_fields": list(fp_info.get("mismatched_fields") or []),
+                    "diffs": dict(fp_info.get("diffs") or {}),
+                    "post_export_or_qa": bool(collision_slot.get("post_export_or_qa", False)),
+                    "choices": list(collision_slot.get("choices") or ["archive-and-fresh", "reset"]),
+                }
+            )
+        else:
+            clarifications.append(
+                {
+                    "id": "collision_policy",
+                    "reason": col_err,
+                    "question": collision_slot.get("message"),
+                    "targets": collision_slot.get("collision_targets") or [],
+                    "choices": list(SUPPORTED_COLLISION_POLICIES),
+                }
+            )
 
     if glossary_slot.get("status") != "resolved":
         clarifications.append(
@@ -1342,6 +1592,16 @@ def build_intake_plan(
         "notes_mode": notes_mode,
         "detected_document_type": detected.to_dict(),
         "resolved_tone": tone_profile.to_dict(),
+        "cache_fingerprint": cache_comparison or {
+            "has_existing_state": False,
+            "exact_match": False,
+            "mismatched_fields": [],
+            "diffs": {},
+            "current": current_fingerprint,
+            "stored": {},
+            "post_export_or_qa": False,
+            "lifecycle_state": "none",
+        },
         "slots": slots,
         "slot_errors": slot_errors,
         "warnings": warnings,
@@ -1353,6 +1613,7 @@ def build_intake_plan(
             "output_path": proposed_output,
             "pdf_mode": pdf_mode_slot.get("value"),
             "collision": collision_slot.get("value"),
+            "cache_action": collision_slot.get("cache_action"),
             "glossary_path": glossary_slot.get("value"),
             "tone": tone_profile.preset_id,
             "notes_mode": notes_mode,
@@ -1406,8 +1667,11 @@ def save_manifest_run(
     confirmed: bool = False,
     confirmed_by: Optional[str] = None,
     output_sha256: Optional[str] = None,
+    fingerprint: Optional[Mapping[str, Any]] = None,
+    lifecycle_state: Optional[str] = None,
+    archive_record: Optional[Mapping[str, Any]] = None,
 ) -> tuple[Path, str]:
-    """Atomically persist a run record (slots, plan_hash, status, db link) to `.mmxlate/manifest.json`."""
+    """Atomically persist a run record (slots, plan_hash, fingerprint, archive log) to `.mmxlate/manifest.json`."""
     target = Path(manifest_path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     manifest = load_manifest(target)
@@ -1416,6 +1680,14 @@ def save_manifest_run(
     effective_run_id = run_id or f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
     now = datetime.now(timezone.utc).isoformat()
     existing = dict(runs.get(effective_run_id) or {})
+
+    eff_doc_id = doc_id or plan.get("doc_id") or existing.get("doc_id")
+    eff_db_path = str(db_path) if db_path else (plan.get("db_path") or existing.get("db_path"))
+    col_slot = (plan.get("slots") or {}).get("collision") or {}
+    plan_fp_cur = (plan.get("cache_fingerprint") or {}).get("current")
+    eff_run_fp = dict(fingerprint) if fingerprint is not None else (
+        dict(plan_fp_cur) if isinstance(plan_fp_cur, Mapping) else existing.get("fingerprint")
+    )
 
     record = {
         "run_id": effective_run_id,
@@ -1426,8 +1698,8 @@ def save_manifest_run(
         "confirmed_by": confirmed_by or existing.get("confirmed_by"),
         "plan_hash": plan.get("plan_hash"),
         "plan_hash_full": plan.get("plan_hash_full"),
-        "doc_id": doc_id or plan.get("doc_id") or existing.get("doc_id"),
-        "db_path": str(db_path) if db_path else (plan.get("db_path") or existing.get("db_path")),
+        "doc_id": eff_doc_id,
+        "db_path": eff_db_path,
         "source_path": plan.get("source_path"),
         "default_output_dir": str(get_default_output_dir()),
         "proposed_defaults": plan.get("proposed_defaults"),
@@ -1436,9 +1708,43 @@ def save_manifest_run(
         "slot_errors": list(plan.get("slot_errors") or []),
         "warnings": list(plan.get("warnings") or []),
         "resolved_tone": plan.get("resolved_tone"),
+        "cache_action": col_slot.get("cache_action") or existing.get("cache_action"),
+        "fingerprint": eff_run_fp,
         "output_sha256": output_sha256 or existing.get("output_sha256"),
+        "archived_db": (
+            str(archive_record.get("archived_db_path"))
+            if isinstance(archive_record, Mapping) and archive_record.get("archived_db_path")
+            else existing.get("archived_db")
+        ),
     }
     runs[effective_run_id] = record
+
+    if fingerprint is not None and eff_doc_id:
+        db_fps = manifest.setdefault("db_fingerprints", {})
+        prev_fp = dict(db_fps.get(eff_doc_id) or {})
+        eff_out_sha = output_sha256 or prev_fp.get("output_sha256")
+        db_fps[eff_doc_id] = {
+            "doc_id": eff_doc_id,
+            "db_path": eff_db_path or prev_fp.get("db_path"),
+            "source_sha256": fingerprint.get("source_sha256"),
+            "extractor_version": fingerprint.get("extractor_version"),
+            "glossary_hash": fingerprint.get("glossary_hash"),
+            "tone_profile": fingerprint.get("tone_profile") or {},
+            "block_map_hash": fingerprint.get("block_map_hash"),
+            "lifecycle_state": lifecycle_state or status,
+            "output_sha256": eff_out_sha,
+            "validation_status": (
+                status
+                if status in {"passed", "warning", "failed", "typst_exported"}
+                else prev_fp.get("validation_status")
+            ),
+            "updated_at": now,
+        }
+
+    if isinstance(archive_record, Mapping) and archive_record.get("archived_db_path"):
+        archives = manifest.setdefault("archives", [])
+        archives.append(dict(archive_record))
+
     manifest["latest_run_id"] = effective_run_id
     manifest["updated_at"] = now
 
@@ -1527,6 +1833,13 @@ def format_intake_prompt(plan: Mapping[str, Any]) -> str:
     ]
     if plan.get("db_path"):
         lines.append(f"Progress DB:           {plan.get('db_path')}")
+    fp_info = plan.get("cache_fingerprint") or {}
+    if fp_info.get("has_existing_state"):
+        fp_status = "exact match" if fp_info.get("exact_match") else f"MISMATCH ({', '.join(fp_info.get('mismatched_fields') or [])})"
+        lines.append(
+            f"Cache fingerprint:     {fp_status} "
+            f"[lifecycle={fp_info.get('lifecycle_state', 'unknown')}, post_export_or_qa={fp_info.get('post_export_or_qa', False)}]"
+        )
 
     det = plan.get("detected_document_type") or {}
     tone = plan.get("resolved_tone") or {}
