@@ -23,6 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from engine.cache_guard import compute_block_map_hash, compute_current_fingerprint
 from engine.context_manager import DEFAULT_STYLE_PATH
 from engine.intake import (
     EXIT_SLOTS_INCOMPLETE,
@@ -230,6 +231,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Collision policy (`resume`, `skip`, `overwrite`) for intake/execution.",
     )
     parser.add_argument(
+        "--cache-action",
+        choices=("continue", "archive-and-fresh", "reset"),
+        default=None,
+        help="Explicit cache action when an existing progress DB is present (`continue` on exact match only, `archive-and-fresh`, or `reset`).",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="Auto-confirm intake defaults cleanly for non-interactive execution.",
@@ -276,6 +283,10 @@ def main(argv: list[str] | None = None) -> int:
 
     mode = args.mode or ("chapter" if args.chapter else "full-book")
 
+    plan = None
+    m_path = None
+    run_id_for_manifest: str | None = None
+
     if args.intake or args.dry_run or args.confirm_plan:
         if not args.db.exists():
             msg = f"SQLite progress DB not found: {args.db}"
@@ -291,6 +302,11 @@ def main(argv: list[str] | None = None) -> int:
                 if args.chapter and not args.scope
                 else None
             )
+        m_path = resolve_manifest_path(
+            workspace=args.db.parent.parent if args.db.parent.name == "progress" else args.db.parent,
+            manifest_path=args.manifest,
+            repo_root=REPO_ROOT,
+        )
         plan = build_intake_plan(
             source_path=ir_doc.source_path,
             ir=ir_doc,
@@ -310,18 +326,16 @@ def main(argv: list[str] | None = None) -> int:
             pdf_mode=args.pdf_mode,
             scope=args.scope,
             collision=args.collision,
+            cache_action=args.cache_action,
             glossary_path=args.glossary,
             override_glossary_path=args.override_glossary,
             db_path=args.db,
             require_output=bool(args.output or args.output_format),
-        )
-        m_path = resolve_manifest_path(
-            workspace=args.db.parent.parent if args.db.parent.name == "progress" else args.db.parent,
-            manifest_path=args.manifest,
-            repo_root=REPO_ROOT,
+            manifest_path=m_path,
+            block_map_hash=compute_block_map_hash(ir_doc.blocks),
         )
         if args.dry_run:
-            saved_m, run_id = save_manifest_run(
+            saved_m, run_id_for_manifest = save_manifest_run(
                 m_path,
                 plan=plan,
                 status=plan["gate_status"],
@@ -329,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
                 doc_id=ir_doc.doc_id,
             )
             plan["manifest_path"] = str(saved_m)
-            plan["run_id"] = run_id
+            plan["run_id"] = run_id_for_manifest
             plan["manifest_written"] = True
         else:
             plan["manifest_written"] = False
@@ -360,10 +374,11 @@ def main(argv: list[str] | None = None) -> int:
             return int(auth["exit_code"])
 
         if args.manifest or args.confirm_plan:
-            save_manifest_run(
+            _, run_id_for_manifest = save_manifest_run(
                 m_path,
                 plan=plan,
                 status="confirmed",
+                run_id=run_id_for_manifest,
                 db_path=args.db,
                 doc_id=ir_doc.doc_id,
                 confirmed=True,
@@ -440,6 +455,30 @@ def main(argv: list[str] | None = None) -> int:
         if args.json_output:
             print(json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False, indent=2))
         return 1
+
+    if (args.manifest or args.confirm_plan) and plan is not None and m_path is not None:
+        with StateStore(args.db) as store:
+            fin_ir = store.load_document()
+        fin_fp = compute_current_fingerprint(
+            source_sha256=fin_ir.source_sha256,
+            source_format=fin_ir.source_format,
+            glossary_path=args.glossary,
+            override_glossary_path=args.override_glossary,
+            glossary_hash=summary.glossary_sha256 or None,
+            tone_profile=summary.tone_profile,
+            blocks=fin_ir.blocks,
+        )
+        save_manifest_run(
+            m_path,
+            plan=plan,
+            status="batch_exported" if args.adapter == "batch-export" else "in_progress",
+            run_id=run_id_for_manifest,
+            db_path=args.db,
+            doc_id=fin_ir.doc_id,
+            confirmed=True,
+            fingerprint=fin_fp,
+            lifecycle_state="batch_exported" if args.adapter == "batch-export" else "in_progress",
+        )
 
     if args.json_output:
         print(json.dumps(summary.to_dict(), ensure_ascii=False, indent=2))

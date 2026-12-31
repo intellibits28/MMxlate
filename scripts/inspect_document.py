@@ -178,6 +178,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Collision policy (`resume`, `skip`, `overwrite`) for --intake / --dry-run.",
     )
     parser.add_argument(
+        "--cache-action",
+        choices=("continue", "archive-and-fresh", "reset"),
+        default=None,
+        help="Explicit action when an existing progress DB is present (`continue` on exact match only, `archive-and-fresh`, or `reset`).",
+    )
+    parser.add_argument(
         "--glossary",
         type=str,
         default=str(REPO_ROOT / "config" / "glossary.json"),
@@ -243,6 +249,11 @@ def main(argv: list[str] | None = None) -> int:
                     if args.chapter and not args.scope and not args.pages:
                         ch_res_preview = store.resolve_chapter_selector(args.chapter)
 
+        m_path = resolve_manifest_path(
+            workspace=args.workspace,
+            manifest_path=args.manifest,
+            repo_root=REPO_ROOT,
+        )
         intake_plan = build_intake_plan(
             source_path=args.input,
             inspection_report=report_dict,
@@ -261,17 +272,14 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             pages=args.pages,
             collision=args.collision,
+            cache_action=args.cache_action,
             glossary_path=args.glossary,
             override_glossary_path=args.override_glossary,
             workspace_dir=args.workspace,
             db_path=args.db,
+            manifest_path=m_path,
         )
         if args.dry_run:
-            m_path = resolve_manifest_path(
-                workspace=args.workspace,
-                manifest_path=args.manifest,
-                repo_root=REPO_ROOT,
-            )
             saved_m, run_id = save_manifest_run(
                 m_path,
                 plan=intake_plan,
