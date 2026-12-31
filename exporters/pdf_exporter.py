@@ -562,10 +562,79 @@ DEFAULT_VERIFIED_OVERRIDE_REGISTRY = build_matrix_calculus_override_registry(
 
 _IMATH_TOKEN_RE = re.compile(r"(\[\[IMATH_\d{3,}\]\])")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+|mailto:[^)\s]+)\)")
+_PROTECTED_SPAN_SPLIT_RE = re.compile(r"(\[\[(?:IMATH|MATH|CODE)_\d{3,}\]\])")
+_INLINE_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+
+_CITATION_FLIPPED_URL_PAREN_RE = re.compile(
+    r"([A-Za-z0-9._/-]+\.[A-Za-z]{2,})\s*\)\s*([^()\n]{2,80}?)\s*\("
+)
+_CITATION_FLIPPED_URL_YEAR_CLOSE_RE = re.compile(
+    r"([A-Za-z0-9._/-]+\.[A-Za-z]{2,})\s*\)\s*((?:19|20)\d{2}[^()\n]{0,60}?)\s*\)"
+)
+_CITATION_FLIPPED_YEAR_PAREN_RE = re.compile(
+    r"(?<=\s)\)\s*((?:19|20)\d{2}(?:\s+[^\s()]{1,25}){0,6})\s*\("
+)
+_CITATION_DOUBLE_CLOSE_YEAR_RE = re.compile(r"(?<=\s)\)\s*((?:19|20)\d{2})\s*\)")
+_CITATION_DOUBLE_OPEN_YEAR_RE = re.compile(r"(?<=\s)\(\s*((?:19|20)\d{2})\s*\(")
+
+_MYANMAR_COMBINING_RE = re.compile(
+    r"[\u102B-\u103E\u1056-\u1059\u105E-\u1060\u1062-\u1064\u1067-\u106D\u1071-\u1074\u1082-\u108D\u108F\u109A-\u109D]"
+)
+_MYANMAR_CHAR_RE = re.compile(r"[\u1000-\u109F]")
+
+
+def normalize_citation_punctuation(text: str) -> str:
+    """Repair flipped or doubled parentheses in citations/URLs while preserving math/code tokens."""
+    if not text or (")" not in text and "(" not in text):
+        return text
+    parts = _PROTECTED_SPAN_SPLIT_RE.split(text)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        if not seg or (")" not in seg and "(" not in seg):
+            continue
+        seg = _CITATION_FLIPPED_URL_PAREN_RE.sub(r"\1 (\2)", seg)
+        seg = _CITATION_FLIPPED_URL_YEAR_CLOSE_RE.sub(r"\1 (\2)", seg)
+        seg = _CITATION_FLIPPED_YEAR_PAREN_RE.sub(r"(\1)", seg)
+        seg = _CITATION_DOUBLE_CLOSE_YEAR_RE.sub(r"(\1)", seg)
+        seg = _CITATION_DOUBLE_OPEN_YEAR_RE.sub(r"(\1)", seg)
+        parts[idx] = seg
+    return "".join(parts)
+
+
+def sanitize_prose_backticks(text: str) -> str:
+    """Remove stray backticks wrapping Burmese words or unmatched isolated backticks in prose."""
+    if not text or "`" not in text:
+        return text
+    parts = _PROTECTED_SPAN_SPLIT_RE.split(text)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        if not seg or "`" not in seg:
+            continue
+
+        def _clean_pair(m: re.Match[str]) -> str:
+            inner = m.group(1)
+            if _MYANMAR_CHAR_RE.search(inner):
+                return inner
+            return m.group(0)
+
+        seg = _INLINE_BACKTICK_RE.sub(_clean_pair, seg)
+        # Strip only unmatched backticks (keep valid balanced ASCII `code` pairs intact)
+        if "`" in seg:
+            out_parts: list[str] = []
+            last = 0
+            for m in _INLINE_BACKTICK_RE.finditer(seg):
+                out_parts.append(seg[last : m.start()].replace("`", ""))
+                out_parts.append(m.group(0))
+                last = m.end()
+            out_parts.append(seg[last:].replace("`", ""))
+            seg = "".join(out_parts)
+        parts[idx] = seg
+    return "".join(parts)
 
 
 _MYANMAR_SPACE_PUNCT_RE = re.compile(r"[ \t]+([။၊])")
 _MYANMAR_JOIN_PUNCT_RE = re.compile(r"(?<=\S)([။၊])")
+_TYPST_PUNCT_STOP_CHARS = frozenset("\\#*_`$<>[]~/")
 
 
 def _bind_myanmar_punctuation(text: str) -> str:
@@ -576,6 +645,44 @@ def _bind_myanmar_punctuation(text: str) -> str:
     return _MYANMAR_JOIN_PUNCT_RE.sub("\u2060\\1", s)
 
 
+def _protect_myanmar_punct_typst(escaped_text: str) -> str:
+    """Wrap trailing word/syllable + WJ + ။/၊ in #box[...] so Typst never orphans punctuation."""
+    if not escaped_text or "\u2060" not in escaped_text:
+        return escaped_text
+    out: list[str] = []
+    pos = 0
+    n = len(escaped_text)
+    while pos < n:
+        wj_idx = escaped_text.find("\u2060", pos)
+        if wj_idx == -1 or wj_idx + 1 >= n or escaped_text[wj_idx + 1] not in ("။", "၊"):
+            out.append(escaped_text[pos:])
+            break
+        punct = escaped_text[wj_idx + 1]
+        # Walk backwards from wj_idx up to 8 safe characters, stopping at whitespace or Typst syntax
+        start = wj_idx
+        steps = 0
+        while start > pos and steps < 8:
+            ch = escaped_text[start - 1]
+            if ch.isspace() or ch in _TYPST_PUNCT_STOP_CHARS:
+                break
+            start -= 1
+            steps += 1
+        # Advance start forward if it landed inside a Myanmar combining mark or after virama U+1039
+        while start < wj_idx and (
+            _MYANMAR_COMBINING_RE.match(escaped_text[start])
+            or (start > 0 and escaped_text[start - 1] == "\u1039")
+        ):
+            start += 1
+        if start < wj_idx:
+            out.append(escaped_text[pos:start])
+            tail = escaped_text[start:wj_idx]
+            out.append(f"#box[{tail}\u2060{punct}]")
+        else:
+            out.append(escaped_text[pos : wj_idx + 2])
+        pos = wj_idx + 2
+    return "".join(out)
+
+
 def _escape_typst_inline(text: str) -> str:
     """Escape an inline text segment without adding line-start escapes mid-line."""
     if not text:
@@ -584,26 +691,47 @@ def _escape_typst_inline(text: str) -> str:
     s = s.replace("\\", "\\\\")
     for ch in ("#", "*", "_", "`", "$", "<", ">", "@", "[", "]", "~"):
         s = s.replace(ch, f"\\{ch}")
-    return s.replace("//", "\\//").replace("/*", "\\/*")
+    s = s.replace("//", "\\//").replace("/*", "\\/*")
+    return _protect_myanmar_punct_typst(s)
 
 
 def _render_links_and_escape(text: str, is_line_start: bool = True) -> str:
-    """Escape text while converting Markdown `[label](url)` links into Typst `#link(...)`."""
+    """Escape text while converting Markdown `[label](url)` links and ASCII `` `code` `` spans into Typst."""
     if not text:
         return ""
+    cleaned = sanitize_prose_backticks(normalize_citation_punctuation(text))
+
+    def _render_plain_or_code(seg: str, *, line_start: bool) -> str:
+        if "`" not in seg:
+            return escape_typst_content(seg) if line_start else _escape_typst_inline(seg)
+        parts: list[str] = []
+        last_c = 0
+        for cm in _INLINE_BACKTICK_RE.finditer(seg):
+            pre = seg[last_c : cm.start()]
+            if pre:
+                parts.append(escape_typst_content(pre) if (line_start and last_c == 0) else _escape_typst_inline(pre))
+            code_inner = cm.group(1).strip()
+            if code_inner:
+                parts.append(f'#raw("{escape_typst_string(code_inner)}")')
+            last_c = cm.end()
+        post = seg[last_c:]
+        if post:
+            parts.append(escape_typst_content(post) if (line_start and last_c == 0) else _escape_typst_inline(post))
+        return "".join(parts)
+
     out: list[str] = []
     last = 0
-    for m in _MD_LINK_RE.finditer(text):
-        before = text[last : m.start()]
+    for m in _MD_LINK_RE.finditer(cleaned):
+        before = cleaned[last : m.start()]
         if before:
-            out.append(escape_typst_content(before) if (is_line_start and last == 0) else _escape_typst_inline(before))
+            out.append(_render_plain_or_code(before, line_start=(is_line_start and last == 0)))
         label = m.group(1).strip()
         url = m.group(2).strip()
         out.append(f'#link("{escape_typst_string(url)}")[{_escape_typst_inline(label)}]')
         last = m.end()
-    tail = text[last:]
+    tail = cleaned[last:]
     if tail:
-        out.append(escape_typst_content(tail) if (is_line_start and last == 0) else _escape_typst_inline(tail))
+        out.append(_render_plain_or_code(tail, line_start=(is_line_start and last == 0)))
     return "".join(out)
 
 
@@ -843,6 +971,18 @@ def _filter_active_notes(
     return active
 
 
+def _sanitize_note_field(text: str) -> str:
+    """Clean stray unbalanced leading/trailing brackets, backticks, and flipped citation parens in notes."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if s.startswith("[") and s.count("[") > s.count("]"):
+        s = s[1:].lstrip()
+    if s.endswith("[") and s.count("[") > s.count("]"):
+        s = s[:-1].rstrip()
+    return sanitize_prose_backticks(normalize_citation_punctuation(s))
+
+
 def _render_translation_notes_typst(
     notes: list[dict[str, Any]] | None,
     *,
@@ -897,7 +1037,7 @@ def _render_translation_notes_typst(
 
         body_parts: list[str] = [f'#text(weight: "bold")[{escape_typst_content(header_text)}]']
 
-        src_excerpt = str(note.get("source_excerpt") or "").strip()
+        src_excerpt = _sanitize_note_field(str(note.get("source_excerpt") or "").strip())
         if src_excerpt:
             src_typ = _render_rich_text_typst(
                 src_excerpt,
@@ -908,7 +1048,9 @@ def _render_translation_notes_typst(
             if src_typ:
                 body_parts.append(f"မူရင်းကိုးကား: {src_typ}")
 
-        lit_render = normalize_myanmar_unicode_canonical(str(note.get("literal_rendering") or "").strip())
+        lit_render = _sanitize_note_field(
+            normalize_myanmar_unicode_canonical(str(note.get("literal_rendering") or "").strip())
+        )
         if lit_render:
             lit_typ = _render_rich_text_typst(
                 lit_render,
@@ -919,7 +1061,9 @@ def _render_translation_notes_typst(
             if lit_typ:
                 body_parts.append(f"မူရင်းအတိုင်း ဘာသာပြန်ချက်: {lit_typ}")
 
-        note_mm = normalize_myanmar_unicode_canonical(str(note.get("note_burmese") or "").strip())
+        note_mm = _sanitize_note_field(
+            normalize_myanmar_unicode_canonical(str(note.get("note_burmese") or "").strip())
+        )
         if note_mm:
             note_typ = _render_rich_text_typst(
                 note_mm,
@@ -930,7 +1074,9 @@ def _render_translation_notes_typst(
             if note_typ:
                 body_parts.append(f"မှတ်ချက်: {note_typ}")
 
-        sug_term = normalize_myanmar_unicode_canonical(str(note.get("suggested_term") or "").strip())
+        sug_term = _sanitize_note_field(
+            normalize_myanmar_unicode_canonical(str(note.get("suggested_term") or "").strip())
+        )
         if sug_term:
             sug_typ = _render_rich_text_typst(
                 sug_term,
@@ -985,7 +1131,7 @@ def escape_typst_content(text: str) -> str:
             ln = ln[:lead_len] + "\\" + stripped
         else:
             ln = re.sub(r"^(\s*\d+)\.(\s)", r"\1\\.\2", ln)
-        safe_lines.append(ln)
+        safe_lines.append(_protect_myanmar_punct_typst(ln))
     return "\n".join(safe_lines)
 
 
@@ -1320,6 +1466,8 @@ class TypstPDFExporter:
                 block.translated_text.strip(),
                 block_type=block.block_type,
             )
+            if (block.block_type or "").lower() not in {"code", "equation"}:
+                txt = sanitize_prose_backticks(normalize_citation_punctuation(txt))
             return txt, False
         if block.translation_status == "skipped":
             return (block.source_text or "").strip(), False
@@ -2278,7 +2426,8 @@ class TypstPDFExporter:
                         continue
                     break
 
-                use_grid = len(card_run) >= 2 and int(blk_fmt.get("card_grid_cols", 1) or 1) == 2
+                grid_cols = int(blk_fmt.get("card_grid_cols", 1) or 1)
+                use_grid = len(card_run) >= 2 and grid_cols in (2, 3)
 
                 def _render_single_card(cb: ContentBlock, *, in_grid: bool = False) -> str:
                     ctxt, cfb = self._effective_text(cb)
@@ -2292,9 +2441,14 @@ class TypstPDFExporter:
                         head_typ = _render_rich_text_typst(
                             head_part.strip(), inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
                         )
-                        body_typ = _render_rich_text_typst(
-                            body_part.strip(), inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
-                        )
+                        body_lines = [ln.strip() for ln in body_part.strip().splitlines() if ln.strip()]
+                        rendered_body_lines = [
+                            _render_rich_text_typst(
+                                ln, inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
+                            )
+                            for ln in body_lines
+                        ]
+                        body_typ = "\n#linebreak()\n".join(p for p in rendered_body_lines if p)
                         inner_c = (
                             f'#text(font: ("{self.heading_font}", "DejaVu Sans"), size: 13.5pt, weight: "bold", fill: rgb("#2d5be3"))[{head_typ}]'
                             f"\n#v(3pt)\n"
@@ -2315,8 +2469,9 @@ class TypstPDFExporter:
 
                 rendered_cards = [_render_single_card(cb, in_grid=use_grid) for cb in card_run]
                 if use_grid:
+                    cols_spec = ", ".join(["1fr"] * grid_cols)
                     body_parts.append(
-                        "#block(width: 100%, above: 0.8em, below: 0.9em)[#grid(\n  columns: (1fr, 1fr),\n  gutter: 10pt,\n"
+                        f"#block(width: 100%, above: 0.8em, below: 0.9em)[#grid(\n  columns: ({cols_spec}),\n  gutter: 10pt,\n"
                         + ",\n".join(f"  {rc}" for rc in rendered_cards)
                         + "\n)]\n"
                     )

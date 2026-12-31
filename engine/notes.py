@@ -107,8 +107,52 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+_MYANMAR_COMBINING_MARKS_RE = re.compile(
+    r"[\u102B-\u103E\u1056-\u1059\u105E-\u1060\u1062-\u1064\u1067-\u106D\u1071-\u1074\u1082-\u108D\u108F\u109A-\u109D]"
+)
+
+
 def _norm_ws(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def _safe_truncate_text(text: str, max_chars: int) -> str:
+    """Truncate text cleanly at sentence/word boundaries without splitting Myanmar grapheme clusters."""
+    s = (text or "").strip()
+    if max_chars <= 0 or len(s) <= max_chars:
+        return s
+
+    lo = max(1, int(max_chars * 0.60))
+    cut: int | None = None
+
+    # 1. Prefer sentence boundary within [lo, max_chars]
+    for m in re.finditer(r"[။.!?](?:\s|$)", s[: max_chars + 1]):
+        end_pos = m.start() + 1
+        if lo <= end_pos <= max_chars:
+            cut = end_pos
+
+    # 2. Otherwise cut at whitespace within [lo, max_chars]
+    if cut is None:
+        ws_pos = s.rfind(" ", lo, max_chars + 1)
+        if ws_pos >= lo:
+            cut = ws_pos
+
+    # 3. Fallback: back off from max_chars so we never split a Myanmar combining mark or virama cluster
+    if cut is None:
+        cut = max_chars
+        while cut > 1 and (
+            _MYANMAR_COMBINING_MARKS_RE.match(s[cut])
+            or s[cut - 1] == "\u1039"
+        ):
+            cut -= 1
+
+    out = s[:cut].rstrip()
+    # Strip trailing unmatched opening bracket left by truncation
+    if out.endswith("[") and out.count("[") > out.count("]"):
+        out = out[:-1].rstrip()
+    if not out.endswith(("။", ".", "!", "?", "…")):
+        out = out.rstrip("၊,;: ") + "…"
+    return out
 
 
 def make_note_id(block_id: str, category: str, origin: str, source_excerpt: str) -> str:
@@ -138,7 +182,7 @@ def analyze_extraction_uncertainty(ir: Any) -> list[TranslationNote]:
         note_mm: str,
         asset_ref: Optional[str] = None,
     ) -> None:
-        clean_excerpt = _norm_ws(excerpt)[:200] or f"[block:{blk.block_id}]"
+        clean_excerpt = _safe_truncate_text(_norm_ws(excerpt), 320) or f"[block:{blk.block_id}]"
         nid = make_note_id(blk.block_id, "extraction_uncertainty", "code_extraction", clean_excerpt)
         if nid in seen_ids:
             return
@@ -337,9 +381,9 @@ def validate_and_normalize_model_notes(
                 chapter_id=str(getattr(blk, "chapter_id", "ch_001") or "ch_001"),
                 block_id=bid,
                 source_page=getattr(blk, "source_page", None),
-                source_excerpt=excerpt[:220],
+                source_excerpt=_safe_truncate_text(excerpt, 360),
                 asset_ref=getattr(blk, "asset_path", None),
-                literal_rendering=_norm_ws(translated_by_id.get(bid, ""))[:260],
+                literal_rendering=_safe_truncate_text(_norm_ws(translated_by_id.get(bid, "")), 800),
                 note_burmese=note_mm,
                 suggested_term=clean_suggested,
                 created_at=now,

@@ -785,6 +785,25 @@ def check_rendering(
 
                     if has_myanmar_unicode(text):
                         myanmar_text_present = True
+                        orphan_punct_lines = [
+                            ln.strip()
+                            for ln in text.splitlines()
+                            if ln.strip().lstrip("\u2060").startswith(("။", "၊"))
+                        ]
+                        if orphan_punct_lines:
+                            flagged_pages.add(page_num)
+                            issues.append(
+                                RenderingIssue(
+                                    severity="warning",
+                                    code="orphan_myanmar_punctuation_line",
+                                    message=(
+                                        f"Page {page_num} has {len(orphan_punct_lines)} line(s) starting with "
+                                        f"orphan Myanmar punctuation (။/၊)."
+                                    ),
+                                    page=page_num,
+                                    details={"examples": orphan_punct_lines[:3]},
+                                )
+                            )
                         pdf_zawgyi = [
                             f
                             for f in detect_zawgyi(text)
