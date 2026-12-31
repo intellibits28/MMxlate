@@ -482,6 +482,20 @@ def main(argv: list[str] | None = None) -> int:
         require_output=(args.adapter != "batch-export"),
     )
 
+    is_pure_intake = bool(args.intake and not args.dry_run and not args.yes and not args.confirm_plan)
+    if is_pure_intake:
+        payload = {
+            **intake_plan,
+            "status": "slots_incomplete" if not intake_plan["slots_ready"] else "intake_awaiting_confirmation",
+            "manifest_written": False,
+            "manifest_path": None,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(format_intake_prompt(intake_plan))
+        return EXIT_SLOTS_INCOMPLETE if not intake_plan["slots_ready"] else EXIT_AWAITING_CONFIRMATION
+
     saved_manifest, run_id = save_manifest_run(
         manifest_path,
         plan=intake_plan,
@@ -504,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Manifest saved: {saved_manifest}", file=sys.stderr)
         return EXIT_SLOTS_INCOMPLETE
 
-    if args.dry_run or (args.intake and not args.yes and not args.confirm_plan):
+    if args.dry_run:
         payload = {
             **intake_plan,
             "status": "dry_run_awaiting_confirmation",

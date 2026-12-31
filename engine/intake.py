@@ -979,6 +979,52 @@ def resolve_glossary_slot(
     }
 
 
+def resolve_tone_slot(tone_profile: Any, detected: Any) -> dict[str, Any]:
+    """Treat auto-detected/default tone as a suggestion only; require confirmation or override."""
+    source = getattr(tone_profile, "source", "default")
+    preset_id = getattr(tone_profile, "preset_id", "default")
+    register = getattr(tone_profile, "register", "")
+    doc_type = getattr(tone_profile, "doc_type", "default")
+    mixed_register = bool(getattr(tone_profile, "mixed_register", False))
+    det_type = getattr(detected, "doc_type", doc_type)
+    det_conf = round(float(getattr(detected, "confidence", 0.0)), 3)
+
+    if source in {"explicit_preset", "explicit_custom", "explicit_register", "explicit_doc_type"}:
+        return {
+            "status": "resolved",
+            "value": preset_id,
+            "register": register,
+            "source": source,
+            "doc_type": doc_type,
+            "mixed_register": mixed_register,
+            "suggested_only": False,
+            "locked": False,
+            "error": None,
+            "message": f"Tone confirmed ({source}): {preset_id} ({register})",
+        }
+
+    return {
+        "status": "ambiguous",
+        "value": None,
+        "suggested_tone": preset_id,
+        "suggested_register": register,
+        "source": source,
+        "doc_type": det_type,
+        "doc_type_confidence": det_conf,
+        "mixed_register": mixed_register,
+        "suggested_only": True,
+        "locked": False,
+        "custom_tone_supported": True,
+        "choices": list_tone_presets(),
+        "error": "tone_confirmation_required",
+        "message": (
+            f"Detected document type `{det_type}` -> suggested tone `{preset_id}` "
+            "(suggestion only, never locked). Confirm with `--tone <preset>` or override with any custom "
+            "`--tone \"<style>\"` (e.g., light self-study style for an academic paper)."
+        ),
+    }
+
+
 def compute_plan_hash(plan_payload: Mapping[str, Any]) -> str:
     """Compute deterministic SHA-256 over canonical resolved intake slots & tone config."""
     slots = plan_payload.get("slots") or {}
@@ -1122,6 +1168,8 @@ def build_intake_plan(
         explicit_doc_type=explicit_doc_type,
     )
 
+    tone_slot = resolve_tone_slot(tone_profile, detected)
+
     slots: dict[str, dict[str, Any]] = {
         "source_path": source_slot,
         "output_path": output_slot,
@@ -1129,6 +1177,7 @@ def build_intake_plan(
         "scope": scope_slot,
         "collision": collision_slot,
         "glossary_path": glossary_slot,
+        "tone": tone_slot,
     }
 
     slot_errors: list[dict[str, Any]] = []
@@ -1199,22 +1248,25 @@ def build_intake_plan(
             }
         )
 
-    if tone_profile.source in {"auto_detected", "default"}:
+    if tone_slot.get("status") != "resolved":
         clarifications.append(
             {
                 "id": "tone_confirmation",
-                "reason": "auto_selected_tone_needs_confirmation",
+                "reason": tone_slot.get("error") or "tone_confirmation_required",
                 "question": (
                     f"Auto-detected document type: `{detected.doc_type}` "
                     f"(confidence={detected.confidence:.2f}; signals={list(detected.signals) or ['none']}). "
-                    f"Default tone selected: `{tone_profile.preset_id}` ({tone_profile.display_name}, "
-                    f"mixed_register={tone_profile.mixed_register}). Would you like to keep this tone or choose another?"
+                    f"Suggested tone (not locked): `{tone_profile.preset_id}` ({tone_profile.display_name}, "
+                    f"mixed_register={tone_profile.mixed_register}). "
+                    "Would you like to keep this suggestion, pick another preset, or pass a custom `--tone` "
+                    "(e.g., light self-study Burmese)?"
                 ),
                 "proposed_default": {
                     "doc_type": detected.doc_type,
                     "tone": tone_profile.preset_id,
                     "register": tone_profile.register,
                     "mixed_register": tone_profile.mixed_register,
+                    "suggested_only": True,
                 },
                 "choices": list_tone_presets(),
             }
@@ -1302,6 +1354,7 @@ def build_intake_plan(
             "pdf_mode": pdf_mode_slot.get("value"),
             "collision": collision_slot.get("value"),
             "glossary_path": glossary_slot.get("value"),
+            "tone": tone_profile.preset_id,
             "notes_mode": notes_mode,
         },
         "clarifications": clarifications,
@@ -1491,8 +1544,8 @@ def format_intake_prompt(plan: Mapping[str, Any]) -> str:
 
     slots = plan.get("slots") or {}
     if slots:
-        lines.append("\n6-Slot Validation:")
-        for key in ("source_path", "output_path", "pdf_mode", "scope", "collision", "glossary_path"):
+        lines.append("\nPre-Flight Slot Validation:")
+        for key in ("source_path", "output_path", "pdf_mode", "scope", "collision", "glossary_path", "tone"):
             slot = slots.get(key) or {}
             lines.append(f"  - {key:<14}: [{slot.get('status', 'unknown')}] {slot.get('message') or slot.get('value')}")
 

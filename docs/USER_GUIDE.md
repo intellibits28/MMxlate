@@ -7,27 +7,47 @@
 ## 1. Three Ways to Run MMxlate
 
 ### Option A: One-Command Orchestrator (`scripts/translate_book.py`)
-Runs **Inspect → Extract → Translate → Rebuild PDF → QA Validate** automatically in a single command:
+Runs **Pre-Flight Gate (`--dry-run` -> `--confirm-plan`) → Inspect → Extract → Translate → Rebuild → QA Validate**. On Android/Termux, the default output directory is `"/storage/emulated/0/Download/MMxlate translated documents"`.
+
+Gate exit codes: `0` = completed/skipped (`--collision skip`), `2` = missing/invalid/ambiguous slots or unconfirmed `--tone`, `4` = `--dry-run` / awaiting HITL confirmation (`--confirm-plan <plan_hash>`), `5` = `--confirm-plan` hash mismatch.
 
 ```bash
-# Chapter mode (by 1-based chapter number, chapter_id, or title substring)
+# 0. Read-only intake preview (no .mmxlate/manifest.json write)
+python3 scripts/translate_book.py --input "/path/to/book.pdf" --intake --json
+
+# 1. Dry-run gate for Chapter mode (persists .mmxlate/manifest.json; exit 4 when ready)
 python3 scripts/translate_book.py \
   --input "/path/to/book.pdf" \
   --mode chapter \
   --chapter 2 \
+  --tone default \
+  --collision resume \
   --adapter claude \
-  --output "/path/to/book_ch02_mm.pdf" \
-  --json
+  --output "/storage/emulated/0/Download/MMxlate translated documents/book_ch02_mm.pdf" \
+  --dry-run --json
 
-# Full-book mode (with standalone per-chapter PDFs + compact prompt)
+# 2. Execute after HITL confirmation (--confirm-plan <plan_hash>, or --yes with explicit slots & --tone)
+python3 scripts/translate_book.py \
+  --input "/path/to/book.pdf" \
+  --mode chapter \
+  --chapter 2 \
+  --tone default \
+  --collision resume \
+  --adapter claude \
+  --output "/storage/emulated/0/Download/MMxlate translated documents/book_ch02_mm.pdf" \
+  --confirm-plan <plan_hash> --json
+
+# Full-book mode (with custom tone override, standalone per-chapter PDFs, and compact prompt)
 python3 scripts/translate_book.py \
   --input "/path/to/book.pdf" \
   --mode full-book \
+  --tone "light self-study Burmese" \
   --emit-chapters \
   --compact-prompt \
+  --collision resume \
   --adapter codex \
-  --output "/path/to/book_mm.pdf" \
-  --json
+  --output "/storage/emulated/0/Download/MMxlate translated documents/book_mm.pdf" \
+  --yes --json
 ```
 
 If installed via `pip install -e .`, `mmxlate` is an alias for `scripts/translate_book.py`.
@@ -73,8 +93,8 @@ python3 scripts/validate_output.py \
 
 ---
 
-### Option C: In-Agent Batch Handoff (`batch-export` / `batch-import`)
-Ideal when you are chatting with **Claude Code, Codex CLI, Gemini CLI, OpenCode, or Antigravity** and want the active agent session itself to do the translation without extra API keys or nested CLI invocations:
+### Option C: Sanctioned In-Agent Batch Handoff (`batch-export` / `batch-import`)
+Ideal when you are chatting with **Claude Code, Codex CLI, Gemini CLI, OpenCode, or Antigravity** and want the active agent session itself to translate exported chunks (note: ad-hoc direct in-chat book translation without the pipeline is forbidden):
 
 ```bash
 # Export pending chunks into prompts.json
@@ -108,7 +128,9 @@ You can simply tell your CLI agent:
 ## 3. Tone Presets, Glossaries & Translation Notes
 
 ### Tone Presets (`--tone`, `--doc-type`, `--mixed-register`)
-Priority order: explicit `--tone` / `--register` > `--doc-type` > auto-detected document type.
+Priority order: explicit `--tone` / `--register` > `--doc-type` > auto-detected document type (suggestion only) > default.
+
+**Detected/default tone (including `academic_paper`) is only a suggestion, never a lock.** For example, you can translate an academic paper like *Matrix Calculus* with `--tone "light self-study Burmese"` and your custom tone always wins. When `--tone` is omitted, `--intake` / `--dry-run` exits `2` (`tone_confirmation_required`) so you can confirm a preset or supply a custom tone.
 
 Available presets:
 - `default` — clear, natural self-study / formal-neutral Burmese (keeps established English technical/math terms)
@@ -120,7 +142,7 @@ Available presets:
 - `general_article` — readable journalistic/essay tone
 - `fiction_narrative` — literary narrative style (pair with `--glossary config/glossary_fiction.json`)
 
-Add `--mixed-register` to keep prose accessible while keeping theorems, definitions, and math strictly formal. Use `--intake` (or `--yes` to auto-accept defaults) to preview/confirm tone, output path, and chapter scope before translating.
+Add `--mixed-register` to keep prose accessible while keeping theorems, definitions, and math strictly formal. Use read-only `--intake` to inspect slot/tone suggestions without creating `.mmxlate/manifest.json`, or `--dry-run` + `--confirm-plan <plan_hash>` (`--yes` when all slots and `--tone` are explicit) to confirm and run.
 
 ### Translation Notes (`--notes-mode`)
 - `appendix` *(default)*: appends verified non-dismissed Burmese Translation Notes (`extraction_uncertainty`, `possible_source_error`, `terminology_ambiguity`) at the end of the PDF.

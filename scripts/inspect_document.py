@@ -266,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
             workspace_dir=args.workspace,
             db_path=args.db,
         )
-        if args.dry_run or args.manifest:
+        if args.dry_run:
             m_path = resolve_manifest_path(
                 workspace=args.workspace,
                 manifest_path=args.manifest,
@@ -281,6 +281,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             intake_plan["manifest_path"] = str(saved_m)
             intake_plan["run_id"] = run_id
+            intake_plan["manifest_written"] = True
+        else:
+            intake_plan["manifest_written"] = False
 
         if args.json:
             print(

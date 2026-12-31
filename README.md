@@ -47,19 +47,35 @@ python3 scripts/doctor.py
 
 See [`docs/INSTALL.md`](docs/INSTALL.md) for **Android/Termux**, **Linux**, **macOS**, and **Windows** system packages (`typst`, `tesseract`, `qpdf`, Myanmar & math fonts).
 
-### 2. Translate a Document (One-Command Mode)
+### 2. Translate a Document (Pre-Flight Gate + One-Command Mode)
 
 ```bash
-# Using Claude Code CLI
+# 1. Read-only intake preview (no manifest write; exit 2 with slot/tone suggestions, or 4 when ready)
+python3 scripts/translate_book.py --input "/path/to/paper.pdf" --intake --json
+
+# 2. Dry-run gate (persists .mmxlate/manifest.json with plan_hash; exit 4 when ready)
 python3 scripts/translate_book.py \
   --input "/path/to/paper.pdf" \
   --mode full-book \
+  --tone default \
+  --collision resume \
   --adapter claude \
-  --output "/path/to/paper_mm.pdf"
+  --output "/storage/emulated/0/Download/MMxlate translated documents/paper_mm.pdf" \
+  --dry-run --json
 
-# Using OpenAI Codex CLI / Gemini CLI / Antigravity / OpenAI-compatible API (e.g. Ollama)
-python3 scripts/translate_book.py --input book.epub --adapter codex --mode chapter --chapter 2 --output book_ch02_mm.pdf
-python3 scripts/translate_book.py --input doc.docx  --adapter openai --model gpt-4o-mini --output doc_mm.pdf
+# 3. Execute after confirming plan_hash (or pass --yes once --tone / --mode / --collision are explicit)
+python3 scripts/translate_book.py \
+  --input "/path/to/paper.pdf" \
+  --mode full-book \
+  --tone default \
+  --collision resume \
+  --adapter claude \
+  --output "/storage/emulated/0/Download/MMxlate translated documents/paper_mm.pdf" \
+  --confirm-plan <plan_hash> --json
+
+# Other backends (non-interactive --yes with explicit tone/mode/collision)
+python3 scripts/translate_book.py --input book.epub --adapter codex --mode chapter --chapter 2 --tone fiction_narrative --glossary config/glossary_fiction.json --collision resume --output book_ch02_mm.pdf --yes
+python3 scripts/translate_book.py --input doc.docx  --adapter openai --model gpt-4o-mini --mode full-book --tone technical_manual --collision resume --output doc_mm.pdf --yes
 ```
 
 ### 3. Translate Inside Any CLI Agent Session (No Nested CLI Calls)
