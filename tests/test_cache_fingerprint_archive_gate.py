@@ -173,6 +173,53 @@ class TestCacheGuardHelpers(unittest.TestCase):
         self.assertFalse(cmp_drift["exact_match"])
         self.assertIn("block_map_hash", cmp_drift["mismatched_fields"])
 
+    def test_tone_fingerprint_ignores_volatile_doc_type_but_catches_real_tone_changes(self) -> None:
+        base_tone = {
+            "preset_id": "default",
+            "register": "Clear, informative, natural Burmese",
+            "doc_type": "default",
+            "mixed_register": False,
+        }
+        body_detected_tone = {
+            "preset_id": "default",
+            "register": "Clear, informative, natural Burmese",
+            "doc_type": "legal_document",
+            "mixed_register": False,
+        }
+        stored_state = {
+            "has_existing_state": True,
+            "stored_fingerprint": {
+                "source_sha256": "abc123",
+                "extractor_version": "pdf:1.3.0",
+                "glossary_hash": "glo_1",
+                "tone_profile": body_detected_tone,
+                "block_map_hash": "bmap_1",
+            },
+            "db_block_map_hash": "bmap_1",
+            "sidecar_block_map_hash": "bmap_1",
+            "post_export_or_qa": True,
+            "lifecycle_state": "qa_passed",
+        }
+        current_fp = {
+            "source_sha256": "abc123",
+            "extractor_version": "pdf:1.3.0",
+            "glossary_hash": "glo_1",
+            "tone_profile": base_tone,
+            "block_map_hash": None,
+        }
+        cmp_ok = compare_cache_fingerprints(current_fp, stored_state)
+        self.assertTrue(cmp_ok["exact_match"])
+        self.assertEqual(cmp_ok["mismatched_fields"], [])
+
+        for altered in (
+            {**base_tone, "preset_id": "academic_paper"},
+            {**base_tone, "preset_id": "custom", "register": "light self-study Burmese"},
+            {**base_tone, "mixed_register": True},
+        ):
+            cmp_bad = compare_cache_fingerprints({**current_fp, "tone_profile": altered}, stored_state)
+            self.assertFalse(cmp_bad["exact_match"])
+            self.assertEqual(cmp_bad["mismatched_fields"], ["tone_profile"])
+
 
 class TestCliCacheFingerprintAndArchiveLifecycle(unittest.TestCase):
     def _seed_typst_project(
@@ -674,6 +721,75 @@ class TestCliCacheFingerprintAndArchiveLifecycle(unittest.TestCase):
             self.assertFalse(fake_db.exists())
             res = reset_progress_db(fake_db)
             self.assertEqual(res["removed_paths"], [])
+
+    def test_doc_type_drift_between_inspect_and_db_allows_exact_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = self._seed_typst_project(Path(tmp), tone="default")
+            db_path = Path(ctx["db_path"])
+            # Simulate body-detected doc_type stored in DB while pre-extract inspect sees "default"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                row = conn.execute("SELECT tone_profile_json FROM project_meta LIMIT 1").fetchone()
+                tp = json.loads(row[0] or "{}")
+                tp["doc_type"] = "legal_document"
+                conn.execute("UPDATE project_meta SET tone_profile_json = ?", (json.dumps(tp),))
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Same preset/register/mixed_register resumes cleanly (exit 4, exact_match=True)
+            p_same = _run_cli(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "translate_book.py"),
+                    "--input", str(ctx["src"]),
+                    "--mode", "full-book",
+                    "--output", str(ctx["out_typ"]),
+                    "--output-format", "typst",
+                    "--pdf-mode", "text",
+                    "--tone", "default",
+                    "--collision", "resume",
+                    "--workspace", str(ctx["ws"]),
+                    "--manifest", str(ctx["manifest"]),
+                    "--intake",
+                    "--json",
+                ]
+            )
+            self.assertEqual(p_same.returncode, EXIT_AWAITING_CONFIRMATION, p_same.stderr)
+            same_json = json.loads(p_same.stdout)
+            self.assertTrue(same_json["slots_ready"])
+            self.assertFalse(same_json["manifest_written"])
+            self.assertTrue(same_json["cache_fingerprint"]["exact_match"])
+            self.assertTrue(same_json["cache_fingerprint"]["post_export_or_qa"])
+            self.assertTrue(same_json["slots"]["collision"].get("ask_back_recommended"))
+
+            # Real preset, custom-tone, or mixed_register changes still block silent resume (exit 2)
+            for flags in (
+                ["--tone", "academic_paper"],
+                ["--tone", "light self-study Burmese"],
+                ["--tone", "default", "--mixed-register"],
+            ):
+                p_diff = _run_cli(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "scripts" / "translate_book.py"),
+                        "--input", str(ctx["src"]),
+                        "--mode", "full-book",
+                        "--output", str(ctx["out_typ"]),
+                        "--output-format", "typst",
+                        "--pdf-mode", "text",
+                        *flags,
+                        "--collision", "resume",
+                        "--workspace", str(ctx["ws"]),
+                        "--manifest", str(ctx["manifest"]),
+                        "--intake",
+                        "--json",
+                    ]
+                )
+                self.assertEqual(p_diff.returncode, EXIT_SLOTS_INCOMPLETE, f"{flags}: {p_diff.stderr}")
+                diff_json = json.loads(p_diff.stdout)
+                self.assertEqual(diff_json["slots"]["collision"]["error"], "cache_fingerprint_mismatch")
+                self.assertIn("tone_profile", diff_json["cache_fingerprint"]["mismatched_fields"])
 
 
 if __name__ == "__main__":

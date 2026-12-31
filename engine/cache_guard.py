@@ -107,13 +107,11 @@ def normalize_tone_fingerprint(tone_profile: Any) -> dict[str, Any]:
         return {}
     preset_id = str(data.get("preset_id") or "").strip()
     register = str(data.get("register") or "").strip()
-    doc_type = str(data.get("doc_type") or "").strip()
-    if not (preset_id or register or doc_type):
+    if not (preset_id or register):
         return {}
     return {
         "preset_id": preset_id,
         "register": register,
-        "doc_type": doc_type,
         "mixed_register": bool(data.get("mixed_register", False)),
     }
 
