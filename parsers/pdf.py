@@ -207,6 +207,81 @@ def _normalize_margin_signature(text: str) -> str:
     return re.sub(r"\d+", "#", collapsed)
 
 
+_COMPOUND_HYPHEN_PREFIXES = frozenset(
+    {
+        "low",
+        "high",
+        "real",
+        "multi",
+        "tri",
+        "bi",
+        "single",
+        "two",
+        "three",
+        "non",
+        "pre",
+        "post",
+        "self",
+        "cross",
+        "on",
+        "off",
+        "in",
+        "out",
+        "app",
+        "local",
+        "unit",
+        "time",
+        "signal",
+        "known",
+        "side",
+        "pure",
+        "half",
+        "sub",
+        "auto",
+        "co",
+        "re",
+        "micro",
+        "macro",
+        "wide",
+        "full",
+        "mid",
+        "long",
+        "short",
+        "end",
+        "open",
+        "zero",
+        "well",
+        "ill",
+        "anti",
+        "meta",
+        "inter",
+        "intra",
+        "over",
+        "under",
+        "up",
+        "down",
+    }
+)
+
+
+def _join_hyphenated_wrap(left: str, right: str) -> str:
+    """Join wrapped PDF lines, preserving compound hyphens for known prefixes."""
+    last_tok = left.rsplit(None, 1)[-1] if left else ""
+    if (
+        left.endswith("-")
+        and len(left) >= 2
+        and left[-2].isalpha()
+        and "-" not in last_tok[:-1]
+        and right
+        and right[0].islower()
+    ):
+        stem = last_tok[:-1].lstrip("([{\"'“‘").lower()
+        if stem in _COMPOUND_HYPHEN_PREFIXES:
+            return left + right
+        return left[:-1] + right
+    return left + " " + right
+
+
 def _clean_joined_lines(lines_text: list[str], preserve_newlines: bool = False) -> str:
     """Reconstruct readable text from PDF lines, repairing soft hyphen wraps."""
     if preserve_newlines:
@@ -219,18 +294,7 @@ def _clean_joined_lines(lines_text: list[str], preserve_newlines: bool = False) 
 
     out = cleaned[0]
     for nxt in cleaned[1:]:
-        last_tok = out.rsplit(None, 1)[-1] if out else ""
-        if (
-            out.endswith("-")
-            and len(out) >= 2
-            and out[-2].isalpha()
-            and "-" not in last_tok[:-1]
-            and nxt
-            and nxt[0].islower()
-        ):
-            out = out[:-1] + nxt
-        else:
-            out = out + " " + nxt
+        out = _join_hyphenated_wrap(out, nxt)
     return re.sub(r"[ \t]{2,}", " ", out).strip()
 
 
@@ -1734,6 +1798,8 @@ def _extract_visual_containers_and_dots(
         consumed_bboxes.append(list(cbox))
 
     # 2. Stat Card boxes (stroke or light fill, medium width <= 56% page_width)
+    is_slide_page = page_width > page_height * 1.15
+    max_card_h = max(240.0, page_height * 0.82) if is_slide_page else 240.0
     card_rects: list[list[float]] = []
     for d in page_drawings:
         r = d.get("rect")
@@ -1741,7 +1807,7 @@ def _extract_visual_containers_and_dots(
             continue
         rw = float(r.x1) - float(r.x0)
         rh = float(r.y1) - float(r.y0)
-        if not (135.0 <= rw <= page_width * 0.56 and 42.0 <= rh <= 240.0):
+        if not (135.0 <= rw <= page_width * 0.56 and 42.0 <= rh <= max_card_h):
             continue
         fill = d.get("fill")
         color = d.get("color")
@@ -1758,27 +1824,88 @@ def _extract_visual_containers_and_dots(
     card_items: list[dict[str, Any]] = []
     for cbox in card_rects:
         lines = _spans_in_rect(pdict, cbox)
-        if len(lines) < 2:
+        has_row_peer = is_slide_page and any(
+            pr is not cbox
+            and abs(pr[1] - cbox[1]) <= 18.0
+            and abs((pr[3] - pr[1]) - (cbox[3] - cbox[1])) <= 24.0
+            for pr in card_rects
+        )
+        min_lines = 1 if has_row_peer else 2
+        if len(lines) < min_lines:
             continue
-        lines.sort(key=lambda ln: (round(float(ln["bbox"][1]) / 3.0), float(ln["bbox"][0])))
-        l_texts: list[str] = []
-        l_sizes: list[float] = []
+        lines.sort(
+            key=lambda ln: (
+                round(((float(ln["bbox"][1]) + float(ln["bbox"][3])) / 2.0) / 6.0),
+                float(ln["bbox"][0]),
+            )
+        )
+        l_entries: list[tuple[str, float, list[float]]] = []
         for ln in lines:
             rt, lsz, _, _, _ = _line_stats(ln, body_font_size)
-            if rt.strip():
-                l_texts.append(rt.strip())
-                l_sizes.append(lsz)
-        if len(l_texts) < 2:
+            cleaned_rt = _PUA_ICON_RE.sub("", rt).strip()
+            if cleaned_rt:
+                l_entries.append((cleaned_rt, lsz, [float(v) for v in ln["bbox"]]))
+        if len(l_entries) < min_lines:
             continue
-        title_line = l_texts[0]
-        body_text = _clean_joined_lines(l_texts[1:], preserve_newlines=False)
+
+        # Merge same-row horizontal label items (e.g., S1 | S2 | S3 | S4, • | bullet text) into one line
+        row_entries: list[tuple[str, float, list[float]]] = []
+        for rt, lsz, lb in l_entries:
+            prev_cy = ((row_entries[-1][2][1] + row_entries[-1][2][3]) / 2.0) if row_entries else 0.0
+            cur_cy = (lb[1] + lb[3]) / 2.0
+            if row_entries and abs(cur_cy - prev_cy) <= 4.5:
+                prev_t, prev_sz, prev_b = row_entries[-1]
+                gap_x = lb[0] - prev_b[2]
+                sep = " · " if (gap_x >= 18.0 and prev_t not in {"•", "·", "-", "—", "*"}) else " "
+                row_entries[-1] = (
+                    f"{prev_t}{sep}{rt}",
+                    max(prev_sz, lsz),
+                    [min(prev_b[0], lb[0]), min(prev_b[1], lb[1]), max(prev_b[2], lb[2]), max(prev_b[3], lb[3])],
+                )
+            else:
+                row_entries.append((rt, lsz, lb))
+
+        if len(row_entries) == 1:
+            title_line = row_entries[0][0]
+            body_text = ""
+        elif (
+            len(row_entries) >= 3
+            and re.fullmatch(r"\d{1,2}", row_entries[0][0])
+            and len(row_entries[1][0]) <= 48
+        ):
+            title_line = f"{row_entries[0][0]} — {row_entries[1][0]}"
+            body_start = 2
+        else:
+            title_line = row_entries[0][0]
+            body_start = 1
+
+        if len(row_entries) > 1:
+            card_w = max(80.0, float(cbox[2]) - float(cbox[0]))
+            body_chunks: list[str] = []
+            prev_lb: list[float] | None = None
+            prev_sz = row_entries[0][1]
+            for rt, lsz, lb in row_entries[body_start:]:
+                is_bullet_or_num = bool(_LIST_ITEM_RE.match(rt)) or bool(re.match(r"^\d{1,2}\b", rt))
+                if not body_chunks:
+                    body_chunks.append(rt)
+                else:
+                    v_gap = (lb[1] - prev_lb[3]) if prev_lb else 0.0
+                    prev_short_sent = bool(re.search(r"[.!?]$", body_chunks[-1])) and prev_lb is not None and (prev_lb[2] - float(cbox[0])) < card_w * 0.85
+                    if is_bullet_or_num or v_gap > max(prev_sz * 0.65, 10.0) or prev_short_sent:
+                        body_chunks.append(rt)
+                    else:
+                        body_chunks[-1] = _join_hyphenated_wrap(body_chunks[-1], rt)
+                prev_lb = lb
+                prev_sz = lsz
+            body_text = "\n".join(re.sub(r"[ \t]{2,}", " ", c).strip() for c in body_chunks if c.strip())
+
         card_text = f"{title_line}\n{body_text}" if body_text else title_line
         card_item = {
             "kind": "text",
             "bbox": list(cbox),
             "text": card_text,
             "raw_block": {"bbox": list(cbox), "lines": lines},
-            "avg_font_size": round(l_sizes[1] if len(l_sizes) > 1 else l_sizes[0], 2),
+            "avg_font_size": round(row_entries[1][1] if len(row_entries) > 1 else row_entries[0][1], 2),
             "is_bold": False,
             "is_italic": False,
             "is_mono": False,
@@ -1793,11 +1920,13 @@ def _extract_visual_containers_and_dots(
         consumed_bboxes.append(list(cbox))
 
     for ci in card_items:
-        has_peer = any(
-            peer is not ci and abs(peer["bbox"][1] - ci["bbox"][1]) <= 14.0
+        row_peers = 1 + sum(
+            1
             for peer in card_items
+            if peer is not ci and abs(peer["bbox"][1] - ci["bbox"][1]) <= 14.0
         )
-        ci["card_grid_cols"] = 2 if has_peer else 1
+        ch = float(ci["bbox"][3]) - float(ci["bbox"][1])
+        ci["card_grid_cols"] = min(3, row_peers) if (2 <= row_peers <= 3 and ch <= 265.0) else (2 if row_peers >= 2 and ch <= 240.0 else 1)
         container_items.append(ci)
 
     # 3. Callout boxes (wide light-tinted rectangles)
@@ -1964,15 +2093,21 @@ def _merge_split_prose_lines(
 
         col_r = bucket_right.get(bk, float(prev["bbox"][2]))
         col_w = max(120.0, col_r - float(prev["bbox"][0]))
+        prev_raw_lines = (prev.get("raw_block") or {}).get("lines") or []
+        prev_last_x1 = (
+            float(prev_raw_lines[-1]["bbox"][2])
+            if prev_raw_lines and prev_raw_lines[-1].get("bbox")
+            else float(prev["bbox"][2])
+        )
         short_bold_subhead = (
             bool(prev.get("is_bold"))
             and not bool(item.get("is_bold"))
-            and (col_r - float(prev["bbox"][2])) > col_w * 0.25
+            and (col_r - prev_last_x1) > col_w * 0.25
         )
         short_para_end = (
             p_ends_sent
             and not bool(_LIST_ITEM_RE.match(p_txt))
-            and (col_r - float(prev["bbox"][2])) > col_w * 0.25
+            and (col_r - prev_last_x1) > col_w * 0.25
         )
 
         if (
@@ -1981,18 +2116,7 @@ def _merge_split_prose_lines(
             and not short_bold_subhead
             and not short_para_end
         ):
-            p_last_tok = p_txt.rsplit(None, 1)[-1] if p_txt else ""
-            if (
-                p_txt.endswith("-")
-                and len(p_txt) >= 2
-                and p_txt[-2].isalpha()
-                and "-" not in p_last_tok[:-1]
-                and c_txt
-                and c_txt[0].islower()
-            ):
-                joined = p_txt[:-1] + c_txt
-            else:
-                joined = p_txt + " " + c_txt
+            joined = _join_hyphenated_wrap(p_txt, c_txt)
             prev["text"] = re.sub(r"[ \t]{2,}", " ", joined).strip()
             prev["bbox"] = [
                 min(prev["bbox"][0], item["bbox"][0]),
@@ -2016,31 +2140,49 @@ def _merge_split_prose_lines(
 def _detect_two_column_layout(
     items: list[dict[str, Any]],
     page_width: float,
+    page_height: float | None = None,
 ) -> tuple[bool, float, float]:
     """Detect genuine two-column layout and locate the cleanest vertical gutter.
 
     Returns:
         `(is_two_col, gutter_x, printable_width)`.
     """
-    body_items = [it for it in items if not it.get("is_margin") and not it.get("is_card")]
+    is_slide_page = bool(page_height and page_width > page_height * 1.15)
+    body_items = [
+        it for it in items
+        if not it.get("is_margin") and (is_slide_page or not it.get("is_card"))
+    ]
     if len(body_items) < 4:
         return False, page_width / 2.0, page_width
+
+    if is_slide_page:
+        # Multi-column slide card grids (3+ columns in a row) are handled by _sort_slide_band_columns,
+        # not forced into an asymmetric 2-column split.
+        card_items_only = [it for it in body_items if it.get("is_card")]
+        for ci in card_items_only:
+            row_peers = sum(
+                1 for peer in card_items_only
+                if abs(float(peer["bbox"][1]) - float(ci["bbox"][1])) <= 18.0
+            )
+            if row_peers >= 3:
+                return False, page_width / 2.0, page_width
 
     content_x0 = min(float(it["bbox"][0]) for it in body_items)
     content_x1 = max(float(it["bbox"][2]) for it in body_items)
     printable_w = max(page_width * 0.50, content_x1 - content_x0)
     center_x = (content_x0 + content_x1) / 2.0
 
+    narrow_ratio = 0.74 if is_slide_page else 0.56
     narrow_items = [
         it for it in body_items
-        if (float(it["bbox"][2]) - float(it["bbox"][0])) < printable_w * 0.56
+        if (float(it["bbox"][2]) - float(it["bbox"][0])) < printable_w * narrow_ratio
     ]
     if len(narrow_items) < 4:
         return False, center_x, printable_w
 
-    # Scan candidate vertical gutter lines across central 35%-65% of printable width
-    scan_lo = content_x0 + printable_w * 0.35
-    scan_hi = content_x0 + printable_w * 0.65
+    # Scan candidate vertical gutter lines (wider range for asymmetric slide columns)
+    scan_lo = content_x0 + printable_w * (0.22 if is_slide_page else 0.35)
+    scan_hi = content_x0 + printable_w * (0.78 if is_slide_page else 0.65)
     best_gutter = center_x
     best_score: tuple[int, float, float] | None = None
 
@@ -2093,12 +2235,15 @@ def _classify_column_bucket(
     bbox: list[float],
     gutter_x: float,
     printable_w: float,
+    *,
+    is_slide_page: bool = False,
 ) -> str:
     """Classify a bounding box on a two-column page as 'full', 'left', or 'right'."""
     x0, _, x1, _ = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
     w = x1 - x0
     spans_gutter = x0 < gutter_x - 12.0 and x1 > gutter_x + 12.0
-    if w >= printable_w * 0.60 or spans_gutter:
+    full_ratio = 0.78 if is_slide_page else 0.60
+    if w >= printable_w * full_ratio or spans_gutter:
         return "full"
     return "left" if ((x0 + x1) / 2.0) < gutter_x else "right"
 
@@ -2160,14 +2305,88 @@ def _link_images_to_captions_column_aware(
     return links
 
 
+def _sort_slide_band_columns(band_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order multi-column slide rows and column strips cleanly without interleaving."""
+    if len(band_items) <= 1:
+        return list(band_items)
+
+    # Split into vertical row sub-bands: cards stack as distinct rows (gap >= 16pt),
+    # while non-card captions directly below a card (gap <= 32pt) stay with that row.
+    y_sorted = sorted(band_items, key=lambda it: (float(it["bbox"][1]), float(it["bbox"][0])))
+    row_bands: list[list[dict[str, Any]]] = []
+    cur_band: list[dict[str, Any]] = []
+    cur_max_y1 = -1e9
+    cur_card_max_y1 = -1e9
+
+    for it in y_sorted:
+        y0 = float(it["bbox"][1])
+        y1 = float(it["bbox"][3])
+        if not cur_band:
+            cur_band = [it]
+            cur_max_y1 = y1
+            if it.get("is_card"):
+                cur_card_max_y1 = y1
+            continue
+        card_split = bool(it.get("is_card")) and cur_card_max_y1 > -1e8 and (y0 - cur_card_max_y1) >= 16.0
+        gap_split = (y0 - cur_max_y1) >= 28.0
+        if card_split or gap_split:
+            row_bands.append(cur_band)
+            cur_band = [it]
+            cur_max_y1 = y1
+            cur_card_max_y1 = y1 if it.get("is_card") else -1e9
+        else:
+            cur_band.append(it)
+            cur_max_y1 = max(cur_max_y1, y1)
+            if it.get("is_card"):
+                cur_card_max_y1 = max(cur_card_max_y1, y1)
+    if cur_band:
+        row_bands.append(cur_band)
+
+    out: list[dict[str, Any]] = []
+    for rb in row_bands:
+        if len(rb) <= 1:
+            out.extend(rb)
+            continue
+        x_sorted = sorted(rb, key=lambda it: (float(it["bbox"][0]), float(it["bbox"][1])))
+        col_clusters: list[tuple[float, list[dict[str, Any]]]] = []
+        cur_items: list[dict[str, Any]] = []
+        cur_x1 = -1e9
+        for it in x_sorted:
+            ix0, ix1 = float(it["bbox"][0]), float(it["bbox"][2])
+            if not cur_items:
+                cur_items = [it]
+                cur_x1 = ix1
+            elif ix0 - cur_x1 >= 18.0:
+                col_clusters.append((float(cur_items[0]["bbox"][0]), cur_items))
+                cur_items = [it]
+                cur_x1 = ix1
+            else:
+                cur_items.append(it)
+                cur_x1 = max(cur_x1, ix1)
+        if cur_items:
+            col_clusters.append((float(cur_items[0]["bbox"][0]), cur_items))
+
+        if len(col_clusters) >= 2:
+            col_clusters.sort(key=lambda pair: pair[0])
+            for _, cl in col_clusters:
+                cl.sort(key=lambda it: (round(float(it["bbox"][1]) / 4.0), float(it["bbox"][0])))
+                out.extend(cl)
+        else:
+            rb.sort(key=lambda it: (round(float(it["bbox"][1]) / 5.0), float(it["bbox"][0])))
+            out.extend(rb)
+    return out
+
+
 def _sort_items_reading_order(
     items: list[dict[str, Any]],
     page_width: float,
+    page_height: float | None = None,
 ) -> list[dict[str, Any]]:
     """Sort page items (text, tables, images) in band-aware single- or two-column reading order."""
     if len(items) <= 1:
         return items
 
+    is_slide_page = bool(page_height and page_width > page_height * 1.15)
     top_margins = [it for it in items if it.get("is_margin") and it.get("is_top_margin")]
     bottom_margins = [it for it in items if it.get("is_margin") and not it.get("is_top_margin")]
     body_items = [it for it in items if not it.get("is_margin")]
@@ -2175,8 +2394,12 @@ def _sort_items_reading_order(
     top_margins.sort(key=lambda it: (round(it["bbox"][1] / 5.0), it["bbox"][0]))
     bottom_margins.sort(key=lambda it: (round(it["bbox"][1] / 5.0), it["bbox"][0]))
 
-    is_two_col, gutter_x, printable_w = _detect_two_column_layout(body_items, page_width)
+    is_two_col, gutter_x, printable_w = _detect_two_column_layout(
+        body_items, page_width, page_height=page_height
+    )
     if not is_two_col:
+        if is_slide_page:
+            return top_margins + _sort_slide_band_columns(body_items) + bottom_margins
         body_sorted = sorted(body_items, key=lambda it: (round(it["bbox"][1] / 5.0), it["bbox"][0]))
         return top_margins + body_sorted + bottom_margins
 
@@ -2184,7 +2407,7 @@ def _sort_items_reading_order(
     full_width: list[dict[str, Any]] = []
     column_items: list[dict[str, Any]] = []
     for it in body_items:
-        if _classify_column_bucket(it["bbox"], gutter_x, printable_w) == "full":
+        if _classify_column_bucket(it["bbox"], gutter_x, printable_w, is_slide_page=is_slide_page) == "full":
             full_width.append(it)
         else:
             column_items.append(it)
@@ -2199,10 +2422,14 @@ def _sort_items_reading_order(
             return
         left_col = [it for it in band_items if ((it["bbox"][0] + it["bbox"][2]) / 2.0) < gutter_x]
         right_col = [it for it in band_items if ((it["bbox"][0] + it["bbox"][2]) / 2.0) >= gutter_x]
-        left_col.sort(key=lambda it: (round(it["bbox"][1] / 4.0), it["bbox"][0]))
-        right_col.sort(key=lambda it: (round(it["bbox"][1] / 4.0), it["bbox"][0]))
-        ordered.extend(left_col)
-        ordered.extend(right_col)
+        if is_slide_page:
+            ordered.extend(_sort_slide_band_columns(left_col))
+            ordered.extend(_sort_slide_band_columns(right_col))
+        else:
+            left_col.sort(key=lambda it: (round(it["bbox"][1] / 4.0), it["bbox"][0]))
+            right_col.sort(key=lambda it: (round(it["bbox"][1] / 4.0), it["bbox"][0]))
+            ordered.extend(left_col)
+            ordered.extend(right_col)
 
     for fw in full_width:
         fw_y0 = float(fw["bbox"][1])
@@ -3043,7 +3270,7 @@ class PDFParser(BaseParser):
                 )
 
                 # Detect 2-column gutter before overlapping prose & equation merging
-                pre_two_col, pre_gutter_x, _ = _detect_two_column_layout(raw_text_items, pw)
+                pre_two_col, pre_gutter_x, _ = _detect_two_column_layout(raw_text_items, pw, page_height=ph)
 
                 # Reassemble prose paragraphs split into vertically overlapping blocks by tall inline math
                 raw_text_items = merge_overlapping_prose_items(
@@ -3094,7 +3321,7 @@ class PDFParser(BaseParser):
                 for img in extracted_images:
                     page_elements.append({"kind": "image", "bbox": img.bbox, "image": img})
 
-                is_two_col, gutter_x, printable_w = _detect_two_column_layout(page_elements, pw)
+                is_two_col, gutter_x, printable_w = _detect_two_column_layout(page_elements, pw, page_height=ph)
                 _link_images_to_captions_column_aware(
                     extracted_images,
                     caption_candidates,
@@ -3103,7 +3330,7 @@ class PDFParser(BaseParser):
                     printable_w=printable_w,
                 )
 
-                ordered_elements = _sort_items_reading_order(page_elements, pw)
+                ordered_elements = _sort_items_reading_order(page_elements, pw, page_height=ph)
                 cover_title_assigned = False
 
                 # Align mid-page chapter transitions to each chapter's actual heading position

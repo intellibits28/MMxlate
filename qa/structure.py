@@ -752,9 +752,11 @@ def check_pdf_toc_and_outline(pdf_path: str | Path) -> dict[str, Any]:
         for pno in range(1, len(doc) + 1):
             page = doc[pno - 1]
             text = page.get_text("text") or ""
-            if re.search(r"(?m)^မာတိကာ(?:\s*\(Contents\))?(?:\s|$)", text):
+            has_toc_title = bool(re.search(r"(?m)^မာတိကာ(?:\s*\(Contents\))?(?:\s|$)", text))
+            if has_toc_title:
                 toc_body_pages.append(pno)
             pdict = page.get_text("dict") or {}
+            seen_toc_hdr = False
             for blk in pdict.get("blocks", []):
                 if blk.get("type") != 0:
                     continue
@@ -764,6 +766,11 @@ def check_pdf_toc_and_outline(pdf_path: str | Path) -> dict[str, Any]:
                         continue
                     line_txt = "".join(str(sp.get("text", "")) for sp in spans).strip()
                     if not line_txt:
+                        continue
+                    if has_toc_title and not seen_toc_hdr:
+                        if line_txt.startswith("မာတိကာ"):
+                            seen_toc_hdr = True
+                        # Skip cover-banner title lines above the TOC heading on the TOC page
                         continue
                     first_sp = next((sp for sp in spans if str(sp.get("text", "")).strip()), spans[0])
                     sz = float(first_sp.get("size", 0.0) or 0.0)
@@ -831,10 +838,17 @@ def check_pdf_toc_and_outline(pdf_path: str | Path) -> dict[str, Any]:
                 matched_pg = heading_num_pages.get(m_num.group(1))
             if matched_pg is None:
                 prefix = t_clean[:14].lower()
-                for h_pg, h_line in heading_line_pages:
-                    if h_line.lower().startswith(prefix) or prefix in h_line.lower():
-                        matched_pg = h_pg
-                        break
+                # Prefer an exact/prefix heading match on the outline target page itself
+                if any(
+                    h_pg == outline_pg and (h_line.lower().startswith(prefix) or prefix in h_line.lower())
+                    for h_pg, h_line in heading_line_pages
+                ):
+                    matched_pg = outline_pg
+                else:
+                    for h_pg, h_line in heading_line_pages:
+                        if h_line.lower().startswith(prefix) or prefix in h_line.lower():
+                            matched_pg = h_pg
+                            break
             if matched_pg is not None and matched_pg != outline_pg:
                 mismatches.append(
                     {"title": t_clean, "outline_page": outline_pg, "heading_page": matched_pg}

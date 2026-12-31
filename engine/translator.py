@@ -35,6 +35,7 @@ from engine.context_manager import (
 )
 from engine.glossary import GlossaryManager, UnresolvedTermsTracker
 from engine.ir import StateStore, compute_source_text_sha256
+from exporters.pdf_exporter import normalize_citation_punctuation, sanitize_prose_backticks
 from qa.completeness import normalize_myanmar_unicode_canonical
 from engine.model_adapter import (
     AgyCliAdapter,
@@ -495,6 +496,8 @@ class DocumentTranslator:
                 restored,
                 block_type=pb.block_type,
             )
+            if (pb.block_type or "").lower() not in {"code", "equation"}:
+                restored = sanitize_prose_backticks(normalize_citation_punctuation(restored))
             block_errors = list(span_errors)
 
             zawgyi_issue = detect_zawgyi(restored)

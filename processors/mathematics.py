@@ -790,7 +790,13 @@ def merge_overlapping_prose_items(
         return bh >= body_font_size * 2.5
 
     def _is_prose_anchor(it: dict[str, Any]) -> bool:
-        if it.get("is_margin") or it.get("kind") != "text":
+        if (
+            it.get("is_margin")
+            or it.get("is_card")
+            or it.get("is_callout")
+            or it.get("is_code_box")
+            or it.get("kind") != "text"
+        ):
             return False
         if _is_standalone_tall_equation(it):
             return False
@@ -811,11 +817,10 @@ def merge_overlapping_prose_items(
         b_right = float(bb[0]) >= split_x - tol
         if (a_left and b_right) or (a_right and b_left):
             return False
-        if is_two_col:
-            # Require horizontal proximity or overlap within the same column
-            h_gap = max(float(ab[0]), float(bb[0])) - min(float(ab[2]), float(bb[2]))
-            if h_gap > body_font_size * 3.5:
-                return False
+        h_gap = max(float(ab[0]), float(bb[0])) - min(float(ab[2]), float(bb[2]))
+        max_h_gap = min(body_font_size * 2.5, 42.0) if is_two_col else min(body_font_size * 1.8, 28.0)
+        if h_gap > max_h_gap:
+            return False
         return True
 
     # Iterative union-find: grow each prose anchor's bounding box with overlapping same-column
@@ -838,15 +843,24 @@ def merge_overlapping_prose_items(
             and bool(it.get("is_bold"))
         )
 
+    def _is_skip_container(it: dict[str, Any]) -> bool:
+        return bool(
+            it.get("is_margin")
+            or it.get("is_card")
+            or it.get("is_callout")
+            or it.get("is_code_box")
+            or it.get("kind") != "text"
+        )
+
     changed = True
     while changed:
         changed = False
         for i in range(n):
-            if raw_text_items[i].get("is_margin") or raw_text_items[i].get("kind") != "text" or tall_eq_flags[i]:
+            if _is_skip_container(raw_text_items[i]) or tall_eq_flags[i]:
                 continue
             ri = _find(i)
             for j in range(i + 1, n):
-                if raw_text_items[j].get("is_margin") or raw_text_items[j].get("kind") != "text" or tall_eq_flags[j]:
+                if _is_skip_container(raw_text_items[j]) or tall_eq_flags[j]:
                     continue
                 rj = _find(j)
                 if ri == rj:
