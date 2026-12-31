@@ -10,6 +10,7 @@ workspace/progress/*.db-shm
 *.db-wal
 *.db-shm
 *.tar.gz
+.mmxlate/
 workspace/reports/*_qa_pages/
 workspace/reports/phase2_m1_regression/
 workspace/reports/*_unresolved_terms.json

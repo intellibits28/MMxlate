@@ -15,6 +15,7 @@ This file provides universal instructions for **any CLI coding or translation ag
 3. **Myanmar Unicode only (zero Zawgyi).** Never emit Zawgyi encoding or orphan Myanmar combining marks.
 4. **Preserve protected tokens & notation.** Keep `[[IMATH_NNN]]`, `[[MATH_NNN]]`, and `[[CODE_NNN]]` tokens intact, and respect bold vectors vs. italic scalars. Never guess broken/garbled equations — record a Translation Note instead.
 5. **No fake completion.** Never claim a translation is complete until `scripts/validate_output.py` passes (`errors == 0`) AND rasterized output pages (`workspace/reports/<doc_id>_qa_pages/`) have been visually inspected.
+6. **Pre-Flight Dry-Run + HITL Confirmation Gate.** Always run `--dry-run` first to validate all 6 slots (`source_path`, `output_path`/`--output-format pdf|epub|typst`, `--pdf-mode text|ocr|auto`, `--scope`, `--collision resume|skip|overwrite`, `--glossary`) and persist `.mmxlate/manifest.json` (`plan_hash`), then wait for HITL confirmation (`--confirm-plan <hash>`) before extraction or translation. **Never** silently fall back to `full-book` on multi-chapter documents, and **never** perform direct in-chat book translation (always use the CLI pipeline or `batch-export`/`batch-import`).
 
 ## Standard 5-Step Pipeline (Relative Paths)
 
@@ -22,10 +23,11 @@ This file provides universal instructions for **any CLI coding or translation ag
 # 0. Verify environment, fonts, Typst, and CLI tools
 python3 scripts/doctor.py
 
-# 1. Inspect source document (.pdf, .epub, .docx)
-python3 scripts/inspect_document.py --input "<source_file>" --json
+# 1. Inspect source document & run 6-slot pre-flight dry-run gate (.mmxlate/manifest.json)
+python3 scripts/inspect_document.py --input "<source_file>" --intake --dry-run --json
+python3 scripts/translate_book.py --input "<source_file>" --mode full-book --output "<output_mm.pdf>" --collision resume --dry-run --json
 
-# 2. Extract DocumentIR + SQLite resumable state
+# 2. Extract DocumentIR + SQLite resumable state (or run translate_book.py --confirm-plan <plan_hash>)
 python3 scripts/extract_content.py --input "<source_file>" --json
 
 # 3. Translate (pick one backend: claude | codex | gemini | agy | openai | cli | batch-export/import)

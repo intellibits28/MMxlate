@@ -13,7 +13,13 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from engine.intake import build_intake_plan, format_intake_prompt
+from engine.intake import (
+    build_intake_plan,
+    format_intake_prompt,
+    resolve_manifest_path,
+    save_manifest_run,
+)
+from engine.ir import StateStore
 from engine.tone import detect_document_type
 from parsers.base import (
     SUPPORTED_EXTENSIONS,
@@ -118,22 +124,67 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--intake",
         action="store_true",
-        help="Run interactive pre-flight clarification & tone selection check.",
+        help="Run interactive pre-flight 6-slot clarification & tone selection check.",
     )
-    parser.add_argument("--output", "-o", type=str, default=None, help="Proposed output path for --intake.")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run 6-slot pre-flight gate, persist `.mmxlate/manifest.json`, and exit without translating.",
+    )
+    parser.add_argument("--output", "-o", type=str, default=None, help="Proposed output path for --intake / --dry-run.")
     parser.add_argument(
         "--output-format",
-        choices=("pdf", "md"),
+        choices=("pdf", "epub", "typst"),
         default=None,
-        help="Proposed output format for --intake.",
+        help="Proposed output format for --intake / --dry-run (`pdf`, `epub`, or `typst`).",
+    )
+    parser.add_argument(
+        "--pdf-mode",
+        choices=("text", "ocr", "auto"),
+        default=None,
+        help="Proposed PDF mode (`text`, `ocr`, `auto`) for --intake / --dry-run.",
+    )
+    parser.add_argument(
+        "--ocr",
+        choices=("auto", "force", "off"),
+        default=None,
+        help="Parser OCR mode (`auto`, `force`, `off`) for --intake / --dry-run.",
     )
     parser.add_argument(
         "--mode",
         choices=("chapter", "full-book"),
         default=None,
-        help="Proposed translation mode for --intake.",
+        help="Proposed translation mode for --intake / --dry-run.",
     )
-    parser.add_argument("--chapter", type=str, default=None, help="Proposed chapter selector for --intake.")
+    parser.add_argument("--chapter", type=str, default=None, help="Proposed chapter selector for --intake / --dry-run.")
+    parser.add_argument("--scope", type=str, default=None, help="Proposed scope (`all`, chapter ID/range) for --intake / --dry-run.")
+    parser.add_argument("--pages", type=str, default=None, help="Proposed 1-based page slice for --intake / --dry-run.")
+    parser.add_argument(
+        "--collision",
+        choices=("resume", "skip", "overwrite"),
+        default=None,
+        help="Collision policy (`resume`, `skip`, `overwrite`) for --intake / --dry-run.",
+    )
+    parser.add_argument(
+        "--glossary",
+        type=str,
+        default=str(REPO_ROOT / "config" / "glossary.json"),
+        help="Path to base glossary JSON for --intake / --dry-run.",
+    )
+    parser.add_argument(
+        "--override-glossary",
+        type=str,
+        default=None,
+        help="Optional override glossary JSON for --intake / --dry-run.",
+    )
+    parser.add_argument(
+        "--workspace",
+        type=str,
+        default=str(REPO_ROOT / "workspace"),
+        help="Workspace directory (default: <repo>/workspace).",
+    )
+    parser.add_argument("--db", type=str, default=None, help="Optional SQLite progress DB path for --intake / --dry-run.")
+    parser.add_argument("--manifest", type=str, default=None, help="Optional `.mmxlate/manifest.json` path.")
     parser.add_argument("--tone", type=str, default=None, help="Tone preset ID or custom description for --intake.")
     parser.add_argument("--doc-type", type=str, default=None, help="Explicit document type override for --intake.")
     reg_grp = parser.add_mutually_exclusive_group()
@@ -159,27 +210,66 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - {d['path']} ({_format_size(d['size_bytes'])})")
         return 0
 
-    if not args.input:
-        parser.error("Provide --input <document_path> or --discover [query]")
+    if args.intake or args.dry_run:
+        report_dict: dict | None = None
+        ir_preview = None
+        ch_res_preview = None
+        if args.input:
+            in_p = Path(args.input).expanduser()
+            if in_p.exists() and in_p.is_file() and in_p.suffix.lower() in SUPPORTED_EXTENSIONS:
+                try:
+                    doc_parser = get_parser(args.input)
+                    report_dict = normalize_inspection_report(doc_parser.inspect(args.input))
+                    report_dict["detected_doc_type"] = detect_document_type(report_dict).to_dict()
+                except Exception:
+                    report_dict = None
+        elif args.db:
+            db_p = Path(args.db).expanduser().resolve()
+            if db_p.exists() and db_p.is_file():
+                with StateStore(db_p) as store:
+                    ir_preview = store.load_document()
+                    if args.chapter and not args.scope and not args.pages:
+                        ch_res_preview = store.resolve_chapter_selector(args.chapter)
 
-    doc_parser = get_parser(args.input)
-    report = doc_parser.inspect(args.input)
-    report_dict = normalize_inspection_report(report)
-    report_dict["detected_doc_type"] = detect_document_type(report_dict).to_dict()
-
-    if args.intake:
         intake_plan = build_intake_plan(
             source_path=args.input,
             inspection_report=report_dict,
+            ir=ir_preview,
             output_path=args.output,
             output_format=args.output_format,
             mode=args.mode,
             chapter=args.chapter,
+            chapter_resolution=ch_res_preview,
             explicit_tone=args.tone,
             explicit_doc_type=args.doc_type,
             mixed_register=args.mixed_register,
             notes_mode=args.notes_mode,
+            pdf_mode=args.pdf_mode,
+            ocr_mode=args.ocr,
+            scope=args.scope,
+            pages=args.pages,
+            collision=args.collision,
+            glossary_path=args.glossary,
+            override_glossary_path=args.override_glossary,
+            workspace_dir=args.workspace,
+            db_path=args.db,
         )
+        if args.dry_run or args.manifest:
+            m_path = resolve_manifest_path(
+                workspace=args.workspace,
+                manifest_path=args.manifest,
+                repo_root=REPO_ROOT,
+            )
+            saved_m, run_id = save_manifest_run(
+                m_path,
+                plan=intake_plan,
+                status=intake_plan["gate_status"],
+                db_path=intake_plan.get("db_path"),
+                doc_id=intake_plan.get("doc_id"),
+            )
+            intake_plan["manifest_path"] = str(saved_m)
+            intake_plan["run_id"] = run_id
+
         if args.json:
             print(
                 json.dumps(
@@ -189,10 +279,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         else:
-            _print_human_report(report_dict)
-            print("")
+            if report_dict is not None:
+                _print_human_report(report_dict)
+                print("")
             print(format_intake_prompt(intake_plan))
-        return 0
+        return int(intake_plan.get("exit_code", 2))
+
+    if not args.input:
+        parser.error("Provide --input <document_path> or --discover [query]")
+
+    doc_parser = get_parser(args.input)
+    report = doc_parser.inspect(args.input)
+    report_dict = normalize_inspection_report(report)
+    report_dict["detected_doc_type"] = detect_document_type(report_dict).to_dict()
 
     if args.json:
         print(json.dumps(report_dict, indent=2, ensure_ascii=False))

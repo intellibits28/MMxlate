@@ -54,16 +54,12 @@ def deliver_epub_atomically(
     temp_epub: str | Path,
     dest_path: str | Path,
     source_path: str | Path | None = None,
+    *,
+    collision: str = "overwrite",
 ) -> tuple[Path, str]:
     """FUSE-safe atomic EPUB delivery that NEVER overwrites the source document."""
     src_temp = Path(temp_epub).expanduser().resolve()
     dst = Path(dest_path).expanduser().resolve()
-
-    if not src_temp.exists() or not src_temp.is_file():
-        raise FileNotFoundError(f"Packaged temp EPUB does not exist: {src_temp}")
-    expected_size = src_temp.stat().st_size
-    if expected_size <= 0:
-        raise ValueError(f"Packaged temp EPUB is empty: {src_temp}")
 
     if source_path is not None:
         orig_real = os.path.realpath(str(Path(source_path).expanduser()))
@@ -72,6 +68,22 @@ def deliver_epub_atomically(
             raise ValueError(
                 f"Refusing to overwrite source document: {dst} matches source {source_path}"
             )
+
+    policy = (collision or "overwrite").strip().lower()
+    if policy not in {"resume", "skip", "overwrite"}:
+        raise ValueError(
+            f"Unsupported collision policy {collision!r}; expected one of: resume, skip, overwrite"
+        )
+
+    if not src_temp.exists() or not src_temp.is_file():
+        raise FileNotFoundError(f"Packaged temp EPUB does not exist: {src_temp}")
+    expected_size = src_temp.stat().st_size
+    if expected_size <= 0:
+        raise ValueError(f"Packaged temp EPUB is empty: {src_temp}")
+
+    if policy == "skip" and dst.exists():
+        logger.info("Collision policy 'skip': keeping existing EPUB at %s", dst)
+        return dst, _compute_sha256(dst)
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_sibling = dst.parent / f".{dst.name}.tmp"
@@ -97,6 +109,10 @@ def deliver_epub_atomically(
             raise IOError(
                 f"Atomic delivery SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
             )
+
+        if policy == "skip" and dst.exists():
+            tmp_sibling.unlink(missing_ok=True)
+            return dst, _compute_sha256(dst)
 
         os.replace(tmp_sibling, dst)
         return dst, expected_sha
@@ -124,6 +140,7 @@ class EPUBExportResult:
     mode: str = "full-book"
     translation_notes_rendered: int = 0
     chapter_epubs: list[dict[str, Any]] = field(default_factory=list)
+    delivery_action: str = "written"
 
 
 _BOOK_CSS = """\
@@ -699,6 +716,7 @@ class EPUBExporter:
         allow_partial: bool = False,
         translation_notes: list[Any] | None = None,
         notes_mode: str = "none",
+        collision: str = "overwrite",
     ) -> EPUBExportResult:
         """Package translated DocumentIR into an EPUB 3 archive and deliver atomically."""
         mode_norm = (notes_mode or "none").strip().lower()
@@ -949,10 +967,12 @@ class EPUBExporter:
                     arcname = "OEBPS/" + full_p.relative_to(oebps_dir).as_posix()
                     zf.write(full_p, arcname, compress_type=zipfile.ZIP_DEFLATED)
 
+        existed_before = Path(output_path).expanduser().resolve().exists()
         delivered_path, sha256 = deliver_epub_atomically(
             temp_epub=temp_epub,
             dest_path=output_path,
             source_path=ir.source_path,
+            collision=collision,
         )
         return EPUBExportResult(
             output_path=delivered_path,
@@ -965,4 +985,5 @@ class EPUBExporter:
             untranslated_warnings=stats["untranslated_warnings"],
             mode=("chapter" if chapter_id is not None else "full-book"),
             translation_notes_rendered=notes_rendered_total,
+            delivery_action=("skipped" if (collision == "skip" and existed_before) else "written"),
         )
