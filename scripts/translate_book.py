@@ -365,7 +365,19 @@ def _build_scoped_ir(ir: DocumentIR, chapter_ids: list[str]) -> DocumentIR:
     )
 
 
+def _configure_utf8_stdio() -> None:
+    """Ensure stdout/stderr emit UTF-8 cleanly even under Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     args = parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,

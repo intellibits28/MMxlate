@@ -45,9 +45,29 @@ def _make_pdf(path: Path, pages: list[str], toc: list[list] | None = None) -> Pa
     return path
 
 
+def _norm_path(path: str | Path) -> str:
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
+def _run_cli(cmd: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        check=False,
+    )
+
+
 def _make_mock_cli_translator(script_path: Path) -> str:
     script_path.write_text(
         """import json, re, sys
+for s in (sys.stdin, sys.stdout):
+    reconf = getattr(s, "reconfigure", None)
+    if callable(reconf):
+        reconf(encoding="utf-8", errors="replace")
 prompt = sys.stdin.read()
 m = re.search(r'"chunk_id"\\s*:\\s*"([^"]+)"', prompt)
 chunk_id = m.group(1) if m else "chunk_0001"
@@ -69,7 +89,7 @@ print(json.dumps(payload, ensure_ascii=False))
 """,
         encoding="utf-8",
     )
-    return f"{sys.executable} {script_path}"
+    return f'"{sys.executable}" "{script_path}"'
 
 
 class TestGlossaryMissingAndFictionWarning(unittest.TestCase):
@@ -119,7 +139,9 @@ class TestSixSlotIntakeValidation(unittest.TestCase):
             self.assertEqual(plan_missing["exit_code"], EXIT_SLOTS_INCOMPLETE)
             src_slot = plan_missing["slots"]["source_path"]
             self.assertEqual(src_slot["status"], "missing")
-            self.assertTrue(any(c["path"] == str(candidate_pdf) for c in src_slot["candidates"]))
+            self.assertTrue(
+                any(_norm_path(c["path"]) == _norm_path(candidate_pdf) for c in src_slot["candidates"])
+            )
 
             # Directory passed as --input -> ambiguous with candidate list
             plan_dir = build_intake_plan(
@@ -434,6 +456,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 [sys.executable, str(REPO_ROOT / "scripts" / script), "--help"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -473,6 +497,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_missing_glos.returncode, EXIT_SLOTS_INCOMPLETE, p_missing_glos.stderr)
@@ -494,6 +520,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_ambig.returncode, EXIT_SLOTS_INCOMPLETE, p_ambig.stderr)
@@ -516,6 +544,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_mismatch.returncode, EXIT_SLOTS_INCOMPLETE, p_mismatch.stderr)
@@ -539,6 +569,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_dry.returncode, EXIT_AWAITING_CONFIRMATION, p_dry.stderr)
@@ -549,7 +581,7 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
             manifest_data = load_manifest(manifest_path)
             latest_run = manifest_data["runs"][manifest_data["latest_run_id"]]
             self.assertEqual(latest_run["plan_hash"], plan_hash)
-            self.assertEqual(latest_run["db_path"], expected_db)
+            self.assertEqual(_norm_path(latest_run["db_path"]), _norm_path(expected_db))
             self.assertEqual(latest_run["status"], "awaiting_confirmation")
 
             # 5. Executing without --confirm-plan / --yes -> exit 4
@@ -572,6 +604,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_no_confirm.returncode, EXIT_AWAITING_CONFIRMATION, p_no_confirm.stderr)
@@ -597,6 +631,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_bad_hash.returncode, EXIT_PLAN_HASH_MISMATCH, p_bad_hash.stderr)
@@ -622,13 +658,15 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_exec.returncode, 0, p_exec.stderr)
             exec_json = json.loads(p_exec.stdout)
             self.assertTrue(out_typ.exists())
             self.assertTrue(Path(expected_db).exists())
-            self.assertEqual(exec_json["db_path"], expected_db)
+            self.assertEqual(_norm_path(exec_json["db_path"]), _norm_path(expected_db))
 
             manifest_after = load_manifest(manifest_path)
             latest_after = manifest_after["runs"][manifest_after["latest_run_id"]]
@@ -655,6 +693,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_col_req.returncode, EXIT_SLOTS_INCOMPLETE, p_col_req.stderr)
@@ -684,6 +724,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_skip_dry.returncode, EXIT_AWAITING_CONFIRMATION)
@@ -709,6 +751,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_skip_exec.returncode, 0, p_skip_exec.stderr)
@@ -737,6 +781,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_resume.returncode, 0, p_resume.stderr)
@@ -766,6 +812,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_over.returncode, 0, p_over.stderr)
@@ -800,6 +848,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_seed.returncode, 0, p_seed.stderr)
@@ -820,6 +870,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_td_dry.returncode, EXIT_AWAITING_CONFIRMATION, p_td_dry.stderr)
@@ -840,6 +892,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_td_bad.returncode, EXIT_PLAN_HASH_MISMATCH, p_td_bad.stderr)
@@ -861,6 +915,8 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
             )
             self.assertEqual(p_td_ok.returncode, 0, p_td_ok.stderr)
@@ -881,7 +937,7 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
             orig_exists = Path.exists
 
             def fake_exists(self_path: Path) -> bool:
-                if str(self_path) == "/storage/emulated/0/Download":
+                if self_path.as_posix().rstrip("/") == "/storage/emulated/0/Download":
                     return True
                 return orig_exists(self_path)
 
@@ -889,12 +945,12 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                 with mock.patch.object(Path, "exists", fake_exists):
                     self.assertEqual(
                         get_default_output_dir(),
-                        Path("/storage/emulated/0/Download/MMxlate translated documents"),
+                        Path("/storage/emulated/0/Download") / "MMxlate translated documents",
                     )
 
             # 2. MMXLATE_OUTPUT_DIR override with spaces appears intact in dry-run preview & manifest.json
             env = {**os.environ, "MMXLATE_OUTPUT_DIR": str(spaced_default_dir)}
-            p_dry = subprocess.run(
+            p_dry = _run_cli(
                 [
                     sys.executable,
                     str(REPO_ROOT / "scripts" / "translate_book.py"),
@@ -905,30 +961,36 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                     "--dry-run",
                     "--json",
                 ],
-                capture_output=True,
-                text=True,
                 env=env,
-                check=False,
             )
             self.assertEqual(p_dry.returncode, EXIT_SLOTS_INCOMPLETE, p_dry.stderr)
             dry_json = json.loads(p_dry.stdout)
             expected_default_out = str(spaced_default_dir / "source_doc_mm.pdf")
-            self.assertEqual(dry_json["proposed_defaults"]["output_path"], expected_default_out)
             self.assertEqual(
-                dry_json["slots"]["output_path"]["proposed_default"]["output_path"],
-                expected_default_out,
+                _norm_path(dry_json["proposed_defaults"]["output_path"]),
+                _norm_path(expected_default_out),
             )
-            self.assertIn("Download/MMxlate translated documents", format_intake_prompt(dry_json))
+            self.assertEqual(
+                _norm_path(dry_json["slots"]["output_path"]["proposed_default"]["output_path"]),
+                _norm_path(expected_default_out),
+            )
+            self.assertIn(
+                "Download/MMxlate translated documents",
+                format_intake_prompt(dry_json).replace("\\", "/"),
+            )
 
             manifest_data = load_manifest(manifest_path)
             latest_run = manifest_data["runs"][manifest_data["latest_run_id"]]
-            self.assertEqual(latest_run["default_output_dir"], str(spaced_default_dir))
-            self.assertEqual(latest_run["proposed_defaults"]["output_path"], expected_default_out)
+            self.assertEqual(_norm_path(latest_run["default_output_dir"]), _norm_path(spaced_default_dir))
+            self.assertEqual(
+                _norm_path(latest_run["proposed_defaults"]["output_path"]),
+                _norm_path(expected_default_out),
+            )
 
             # 3. Explicit --output in space-containing path works end-to-end without splitting on spaces
             cli_cmd = _make_mock_cli_translator(tmp_p / "mock_cli.py")
             explicit_out = spaced_default_dir / "explicit custom output_mm.typ"
-            p_exec = subprocess.run(
+            p_exec = _run_cli(
                 [
                     sys.executable,
                     str(REPO_ROOT / "scripts" / "translate_book.py"),
@@ -944,17 +1006,17 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                     "--yes",
                     "--json",
                 ],
-                capture_output=True,
-                text=True,
                 env=env,
-                check=False,
             )
             self.assertEqual(p_exec.returncode, 0, p_exec.stderr)
             self.assertTrue(explicit_out.exists())
-            self.assertEqual(json.loads(p_exec.stdout)["output_path"], str(explicit_out.resolve()))
+            self.assertEqual(
+                _norm_path(json.loads(p_exec.stdout)["output_path"]),
+                _norm_path(explicit_out),
+            )
 
             # 4. Source-overwrite protection still blocks overwriting source in space-containing dir
-            p_overwrite_src = subprocess.run(
+            p_overwrite_src = _run_cli(
                 [
                     sys.executable,
                     str(REPO_ROOT / "scripts" / "translate_book.py"),
@@ -967,10 +1029,7 @@ class TestCliExitCodesManifestAndEndToEnd(unittest.TestCase):
                     "--yes",
                     "--json",
                 ],
-                capture_output=True,
-                text=True,
                 env=env,
-                check=False,
             )
             self.assertEqual(p_overwrite_src.returncode, EXIT_SLOTS_INCOMPLETE, p_overwrite_src.stderr)
             self.assertEqual(
