@@ -33,6 +33,35 @@ class ExtractedImage:
     xref: int | None = None
     linked_caption_text: str | None = None
     linked_caption_bbox: list[float] | None = None
+    composited_xrefs: list[int] | None = None
+
+
+@dataclass
+class ExtractedIcon:
+    """Represents a small inline UI icon (12–26pt) aligned next to text/card lines."""
+
+    asset_path: str
+    page_number: int
+    bbox: list[float]
+    width: int
+    height: int
+    pt_width: float
+    pt_height: float
+    xref: int | None = None
+
+
+def _rect_iou(a: list[float], b: list[float]) -> float:
+    """Compute intersection-over-union of two `[x0, y0, x1, y1]` bboxes."""
+    x0 = max(a[0], b[0])
+    y0 = max(a[1], b[1])
+    x1 = min(a[2], b[2])
+    y1 = min(a[3], b[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    inter = (x1 - x0) * (y1 - y0)
+    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / max(1e-6, area_a + area_b - inter)
 
 
 def _bbox_overlap_ratio(a: list[float], b: list[float]) -> float:
@@ -132,6 +161,112 @@ def _save_raster_xref(
         return None
 
 
+def _pixmap_for_xref_rgba(doc: fitz.Document, xref: int) -> Any | None:
+    """Load an image xref (with its SMask alpha channel if present) as a Pillow RGBA Image."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+
+    try:
+        info = doc.extract_image(xref)
+    except Exception:
+        info = None
+
+    try:
+        base_pix = fitz.Pixmap(doc, xref)
+        smask_xref = int(info.get("smask", 0) or 0) if info else 0
+        if smask_xref > 0:
+            try:
+                mask_pix = fitz.Pixmap(doc, smask_xref)
+                if base_pix.colorspace is None or base_pix.n - base_pix.alpha > 3:
+                    base_pix = fitz.Pixmap(fitz.csRGB, base_pix)
+                elif base_pix.alpha:
+                    base_pix = fitz.Pixmap(base_pix, 0)
+                pix = fitz.Pixmap(base_pix, mask_pix)
+            except Exception:
+                pix = fitz.Pixmap(fitz.csRGB, base_pix) if (base_pix.n - base_pix.alpha > 3) else base_pix
+        else:
+            if base_pix.colorspace is None or base_pix.n - base_pix.alpha > 3:
+                pix = fitz.Pixmap(fitz.csRGB, base_pix)
+            else:
+                pix = base_pix
+
+        if pix.alpha:
+            if pix.n >= 4:
+                return Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+            return Image.frombytes("LA", (pix.width, pix.height), pix.samples).convert("RGBA")
+        if pix.n == 3:
+            return Image.frombytes("RGB", (pix.width, pix.height), pix.samples).convert("RGBA")
+        if pix.n == 1:
+            return Image.frombytes("L", (pix.width, pix.height), pix.samples).convert("RGBA")
+        rgb_pix = fitz.Pixmap(fitz.csRGB, pix)
+        return Image.frombytes("RGB", (rgb_pix.width, rgb_pix.height), rgb_pix.samples).convert("RGBA")
+    except Exception:
+        return None
+
+
+def _composite_raster_stack(
+    doc: fitz.Document,
+    stack: list[dict[str, Any]],
+    out_stem: Path,
+) -> tuple[Path, int, int, list[int]] | None:
+    """Alpha-composite overlapping raster + translucent scrim layers into one clean PNG."""
+    try:
+        from PIL import Image
+    except ImportError:
+        saved = _save_raster_xref(doc, int(stack[0]["xref"]), out_stem)
+        if saved is None:
+            return None
+        p, w, h = saved
+        return p, w, h, [int(it["xref"]) for it in stack]
+
+    base_xref = int(stack[0]["xref"])
+    canvas = _pixmap_for_xref_rgba(doc, base_xref)
+    if canvas is None:
+        return None
+
+    xrefs = [base_xref]
+    for overlay_item in stack[1:]:
+        oxref = int(overlay_item["xref"])
+        xrefs.append(oxref)
+        ov = _pixmap_for_xref_rgba(doc, oxref)
+        if ov is None:
+            continue
+        # Only composite layers carrying transparency (translucent gradient/scrim overlays);
+        # opaque same-bbox duplicates would erase the underlying hero photo.
+        alpha_extrema = ov.getchannel("A").getextrema()
+        if alpha_extrema[0] >= 255:
+            continue
+        if ov.size != canvas.size:
+            ov = ov.resize(canvas.size, Image.Resampling.LANCZOS)
+        canvas = Image.alpha_composite(canvas, ov)
+
+    # Check non-uniformity before saving (sample up to 64 evenly distributed pixels)
+    rgb = Image.new("RGB", canvas.size, (255, 255, 255))
+    rgb.paste(canvas, mask=canvas.getchannel("A"))
+    w, h = rgb.size
+    first_px = rgb.getpixel((0, 0))
+    cols = min(w, 8)
+    rows = min(h, 8)
+    is_uniform = True
+    for r_i in range(rows):
+        py = (r_i * h) // rows
+        for c_i in range(cols):
+            px = (c_i * w) // cols
+            if rgb.getpixel((px, py)) != first_px:
+                is_uniform = False
+                break
+        if not is_uniform:
+            break
+    if is_uniform:
+        return None
+
+    out_path = out_stem.with_suffix(".png")
+    rgb.save(str(out_path), format="PNG")
+    return out_path, w, h, xrefs
+
+
 def _is_unstroked_white_fill(drawing: dict[str, Any]) -> bool:
     """Return True for pure/near-white unstroked fill rectangles (e.g. Slide/Figma canvases)."""
     if drawing.get("color") is not None:
@@ -165,6 +300,120 @@ def _intersect_rects(a: list[float], b: list[float]) -> list[float] | None:
     return [x0, y0, x1, y1]
 
 
+def _is_diagram_container(
+    cont: dict[str, Any],
+    all_drawings: list[dict[str, Any]],
+) -> tuple[bool, float]:
+    """Classify a vector panel/card container as diagram/mockup vs plain text card.
+
+    Returns `(is_diagram, max_internal_graphic_y1)`.
+    """
+    cb = cont["bbox"]
+    cw, ch = cont["w"], cont["h"]
+    plot_strokes = 0
+    dots_or_rings = 0
+    bars_or_subboxes = 0
+    non_edge_internals = 0
+    max_gfx_y1 = cb[1]
+
+    for d in all_drawings:
+        if d is cont:
+            continue
+        db = d["bbox"]
+        dw, dh = d["w"], d["h"]
+        if _rect_iou(cb, db) >= 0.85:
+            continue
+        cx = (db[0] + db[2]) / 2.0
+        cy = (db[1] + db[3]) / 2.0
+        if not ((cb[0] - 2.0 <= cx <= cb[2] + 2.0) and (cb[1] - 2.0 <= cy <= cb[3] + 2.0)):
+            continue
+        # Ignore thin edge accent bars (e.g. Slide 6 column headers) and full-width horizontal divider rules
+        is_edge_stripe = (
+            (dh <= 8.0 and dw >= cw * 0.70 and (db[1] - cb[1] <= 8.0 or cb[3] - db[3] <= 8.0))
+            or (dw <= 8.0 and dh >= ch * 0.70 and (db[0] - cb[0] <= 8.0 or cb[2] - db[2] <= 8.0))
+        )
+        if is_edge_stripe:
+            continue
+        max_gfx_y1 = max(max_gfx_y1, db[3])
+        is_divider_rule = dh <= 2.0 and len(d.get("items") or []) <= 1 and dw >= cw * 0.70
+        if is_divider_rule:
+            continue
+
+        non_edge_internals += 1
+        items = d.get("items") or []
+        dtype = str(d.get("type") or "")
+        has_curves = any(
+            isinstance(it, (list, tuple)) and it and str(it[0]) == "c"
+            for it in items
+        )
+        if dtype in ("s", "fs") and (
+            (len(items) >= 2 and (dw >= 18.0 or dh >= 18.0))
+            or (dw >= 18.0 and dh >= 18.0)
+        ):
+            plot_strokes += 1
+        elif 4.0 <= dw <= 65.0 and 4.0 <= dh <= 65.0 and (len(items) >= 8 or (len(items) >= 4 and has_curves)):
+            dots_or_rings += 1
+        elif dw >= 12.0 and dh >= 6.0:
+            bars_or_subboxes += 1
+
+    is_diagram = (
+        plot_strokes >= 1
+        or dots_or_rings >= 2
+        or bars_or_subboxes >= 3
+        or (bars_or_subboxes >= 1 and non_edge_internals >= 3)
+    )
+    return is_diagram, max_gfx_y1
+
+
+def _trim_diagram_prose_tail(
+    page: fitz.Page,
+    bbox: list[float],
+    max_gfx_y1: float,
+) -> list[float]:
+    """Trim bottom prose legend lines out of a confirmed diagram container bbox."""
+    if max_gfx_y1 <= bbox[1]:
+        return list(bbox)
+    keep_y1 = max_gfx_y1
+    prose_starts: list[float] = []
+    try:
+        pdict = page.get_text("dict")
+    except Exception:
+        return list(bbox)
+
+    lines_in_box: list[tuple[list[float], str]] = []
+    for blk in pdict.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            lbb = ln.get("bbox")
+            if not lbb or len(lbb) != 4:
+                continue
+            lx = (float(lbb[0]) + float(lbb[2])) / 2.0
+            ly = (float(lbb[1]) + float(lbb[3])) / 2.0
+            if (bbox[0] - 2.0 <= lx <= bbox[2] + 2.0) and (bbox[1] - 2.0 <= ly <= bbox[3] + 2.0):
+                txt = "".join(str(sp.get("text", "")) for sp in ln.get("spans", [])).strip()
+                if txt:
+                    lines_in_box.append(([float(lbb[0]), float(lbb[1]), float(lbb[2]), float(lbb[3])], txt))
+
+    lines_in_box.sort(key=lambda item: (item[0][1], item[0][0]))
+    for lb, txt in lines_in_box:
+        if lb[1] < max_gfx_y1 - 4.0:
+            continue
+        is_short_tick = len(txt) <= 24 and lb[1] <= max_gfx_y1 + 42.0 and not txt.endswith((".", "။"))
+        if is_short_tick:
+            keep_y1 = max(keep_y1, lb[3])
+        elif len(txt) >= 26 or len(txt.split()) >= 5:
+            prose_starts.append(lb[1])
+
+    if prose_starts:
+        first_prose_y0 = min(prose_starts)
+        if first_prose_y0 >= keep_y1 + 10.0:
+            trimmed_y1 = min(bbox[3], keep_y1 + 12.0)
+            if trimmed_y1 - bbox[1] >= 50.0:
+                return [bbox[0], bbox[1], bbox[2], trimmed_y1]
+    return list(bbox)
+
+
 def _cluster_vector_drawings(
     page: fitz.Page,
     exclude_bboxes: list[list[float]],
@@ -190,12 +439,13 @@ def _cluster_vector_drawings(
     page_box = [float(page_rect.x0), float(page_rect.y0), float(page_rect.x1), float(page_rect.y1)]
     page_w = float(page_rect.width)
     page_h = float(page_rect.height)
+    page_area = max(1.0, page_w * page_h)
 
     # Track nested PDF clipping paths (`type == "clip"`) by level so off-canvas / cropped
-    # vector primitives (e.g. Google Slides/Figma/Keynote PDF exports) never bleed outside
-    # their visible clip region onto adjacent columns or text.
+    # vector primitives never bleed outside their visible clip region, WITHOUT isolating nested
+    # Form XObjects (such as Slide 9's shaded band `Tr58`) from their parent diagram container.
     clip_stack: list[tuple[int, list[float]]] = []
-    rects: list[list[float]] = []
+    visible_drawings: list[dict[str, Any]] = []
     clip_groups: dict[tuple[float, float, float, float], dict[str, Any]] = {}
 
     for d in drawings:
@@ -240,27 +490,20 @@ def _cluster_vector_drawings(
 
         w = r[2] - r[0]
         h = r[3] - r[1]
-        # Skip page-wide borders/backgrounds or degenerate zero-size marks
-        if w > page_w * 0.94 and h > page_h * 0.90:
+        if (w * h) / page_area > 0.85 or (w > page_w * 0.94 and h > page_h * 0.90):
             continue
         if w <= 0.2 and h <= 0.2:
             continue
-        # Skip thin full-width header/footer divider rules and horizontal separator lines
         if h < 2.0 and w > page_w * 0.45 and (r[1] < page_h * 0.14 or r[3] > page_h * 0.86):
             continue
         if h < 2.0 and w > page_w * 0.65:
             continue
 
-        # If this primitive belongs to a tight embedded-figure PDF clip box (e.g. an included
-        # PDF/Slides/Figma figure XObject), group all visible primitives of that figure together
-        # under its exact clip bounds so internal sub-blocks and edge labels aren't split apart.
+        ckey: tuple[float, float, float, float] | None = None
         if active_clip is not None:
             cw = active_clip[2] - active_clip[0]
             ch = active_clip[3] - active_clip[1]
-            if (
-                min_width_pt <= cw <= page_w * 0.92
-                and min_height_pt <= ch <= page_h * 0.78
-            ):
+            if min_width_pt <= cw <= page_w * 0.92 and min_height_pt <= ch <= page_h * 0.78:
                 ckey = (
                     round(active_clip[0], 1),
                     round(active_clip[1], 1),
@@ -272,47 +515,133 @@ def _cluster_vector_drawings(
                     clip_groups[ckey] = {"clip_bbox": list(active_clip), "count": 1}
                 else:
                     grp["count"] += 1
-                continue
 
-        rects.append(r)
+        visible_drawings.append(
+            {
+                "bbox": r,
+                "w": w,
+                "h": h,
+                "type": str(dtype or ""),
+                "items": d.get("items") or [],
+                "fill": d.get("fill"),
+                "color": d.get("color"),
+                "clip_key": ckey,
+            }
+        )
 
-    if len(rects) < min_primitives and not any(g["count"] >= min_primitives for g in clip_groups.values()):
-        return []
+    # 1. Container-level Diagram-vs-Text-Card classification
+    raw_containers = [
+        vd
+        for vd in visible_drawings
+        if vd["w"] >= 100.0
+        and vd["h"] >= 80.0
+        and (vd["fill"] is not None or vd["color"] is not None)
+        and not any(_bbox_overlap_ratio(vd["bbox"], ex) > 0.55 for ex in exclude_bboxes)
+    ]
+    containers: list[dict[str, Any]] = []
+    for cont in raw_containers:
+        if any(_rect_iou(cont["bbox"], kept["bbox"]) >= 0.85 for kept in containers):
+            continue
+        containers.append(cont)
 
-    # Connected-component clustering for unclipped / page-level drawings
-    clusters: list[dict[str, Any]] = []
-    for grp in clip_groups.values():
+    diagram_container_boxes: list[list[float]] = []
+    text_card_boxes: list[list[float]] = []
+    for cont in containers:
+        is_diag, max_gfx_y1 = _is_diagram_container(cont, visible_drawings)
+        if is_diag:
+            trimmed = _trim_diagram_prose_tail(page, cont["bbox"], max_gfx_y1)
+            diagram_container_boxes.append(trimmed)
+        else:
+            text_card_boxes.append(list(cont["bbox"]))
+
+    # Merge horizontal showcase strips of >= 2 confirmed diagram containers (e.g. Slide 7 5-mockup row)
+    if len(diagram_container_boxes) >= 2:
+        diagram_container_boxes.sort(key=lambda b: (round(b[1] / 8.0), b[0]))
+        merged_strips: list[list[float]] = []
+        for box in diagram_container_boxes:
+            if merged_strips:
+                prev = merged_strips[-1]
+                if (
+                    abs(prev[1] - box[1]) <= 12.0
+                    and abs(prev[3] - box[3]) <= 12.0
+                    and 0.0 <= (box[0] - prev[2]) <= 45.0
+                ):
+                    prev[2] = max(prev[2], box[2])
+                    prev[1] = min(prev[1], box[1])
+                    prev[3] = max(prev[3], box[3])
+                    continue
+            merged_strips.append(list(box))
+        diagram_container_boxes = merged_strips
+
+    # 2. Fallback connected-component clustering on remaining unboxed primitives
+    skip_rects = diagram_container_boxes + text_card_boxes
+    consumed_clip_keys = {
+        vd["clip_key"]
+        for vd in visible_drawings
+        if vd["clip_key"] is not None
+        and any(_bbox_overlap_ratio(vd["bbox"], sb) > 0.30 for sb in skip_rects)
+    }
+    remaining_rects = [
+        vd["bbox"]
+        for vd in visible_drawings
+        if not any(_bbox_overlap_ratio(vd["bbox"], sb) > 0.30 for sb in skip_rects)
+    ]
+
+    clusters: list[dict[str, Any]] = [
+        {"bbox": list(b), "count": min_primitives, "confirmed_container": True}
+        for b in diagram_container_boxes
+    ]
+    standalone_rects: list[list[float]] = []
+    for ckey, grp in clip_groups.items():
+        if ckey in consumed_clip_keys:
+            continue
         if grp["count"] >= min_primitives:
             clusters.append({"bbox": list(grp["clip_bbox"]), "count": grp["count"]})
-    for r in rects:
-        rx0, ry0, rx1, ry1 = r[0] - merge_pad_pt, r[1] - merge_pad_pt, r[2] + merge_pad_pt, r[3] + merge_pad_pt
-        matching_indices: list[int] = []
-        for idx, cl in enumerate(clusters):
-            cb = cl["bbox"]
-            if not (rx1 < cb[0] or rx0 > cb[2] or ry1 < cb[1] or ry0 > cb[3]):
-                matching_indices.append(idx)
-
-        if not matching_indices:
-            clusters.append({"bbox": list(r), "count": 1})
         else:
-            first_idx = matching_indices[0]
-            merged_bbox = [
-                min(clusters[first_idx]["bbox"][0], r[0]),
-                min(clusters[first_idx]["bbox"][1], r[1]),
-                max(clusters[first_idx]["bbox"][2], r[2]),
-                max(clusters[first_idx]["bbox"][3], r[3]),
-            ]
-            merged_count = clusters[first_idx]["count"] + 1
-            for extra_idx in reversed(matching_indices[1:]):
-                eb = clusters[extra_idx]["bbox"]
-                merged_bbox[0] = min(merged_bbox[0], eb[0])
-                merged_bbox[1] = min(merged_bbox[1], eb[1])
-                merged_bbox[2] = max(merged_bbox[2], eb[2])
-                merged_bbox[3] = max(merged_bbox[3], eb[3])
-                merged_count += clusters[extra_idx]["count"]
-                clusters.pop(extra_idx)
-            clusters[first_idx]["bbox"] = merged_bbox
-            clusters[first_idx]["count"] = merged_count
+            # Small clip-group children not owned by any container fall through into unboxed clustering
+            for vd in visible_drawings:
+                if vd["clip_key"] == ckey and not any(_bbox_overlap_ratio(vd["bbox"], sb) > 0.30 for sb in skip_rects):
+                    standalone_rects.append(vd["bbox"])
+
+    for vd in visible_drawings:
+        if vd["clip_key"] is None and not any(_bbox_overlap_ratio(vd["bbox"], sb) > 0.30 for sb in skip_rects):
+            standalone_rects.append(vd["bbox"])
+    _ = remaining_rects  # kept clear via standalone_rects
+
+    if len(standalone_rects) >= min_primitives or any(cl.get("confirmed_container") or cl["count"] >= min_primitives for cl in clusters):
+        for r in standalone_rects:
+            rx0, ry0, rx1, ry1 = r[0] - merge_pad_pt, r[1] - merge_pad_pt, r[2] + merge_pad_pt, r[3] + merge_pad_pt
+            matching_indices: list[int] = []
+            for idx, cl in enumerate(clusters):
+                if cl.get("confirmed_container"):
+                    continue
+                cb = cl["bbox"]
+                if not (rx1 < cb[0] or rx0 > cb[2] or ry1 < cb[1] or ry0 > cb[3]):
+                    matching_indices.append(idx)
+
+            if not matching_indices:
+                clusters.append({"bbox": list(r), "count": 1})
+            else:
+                first_idx = matching_indices[0]
+                merged_bbox = [
+                    min(clusters[first_idx]["bbox"][0], r[0]),
+                    min(clusters[first_idx]["bbox"][1], r[1]),
+                    max(clusters[first_idx]["bbox"][2], r[2]),
+                    max(clusters[first_idx]["bbox"][3], r[3]),
+                ]
+                merged_count = clusters[first_idx]["count"] + 1
+                for extra_idx in reversed(matching_indices[1:]):
+                    if clusters[extra_idx].get("confirmed_container"):
+                        continue
+                    eb = clusters[extra_idx]["bbox"]
+                    merged_bbox[0] = min(merged_bbox[0], eb[0])
+                    merged_bbox[1] = min(merged_bbox[1], eb[1])
+                    merged_bbox[2] = max(merged_bbox[2], eb[2])
+                    merged_bbox[3] = max(merged_bbox[3], eb[3])
+                    merged_count += clusters[extra_idx]["count"]
+                    clusters.pop(extra_idx)
+                clusters[first_idx]["bbox"] = merged_bbox
+                clusters[first_idx]["count"] = merged_count
 
     # Filter meaningful diagram/chart clusters
     valid: list[list[float]] = []
@@ -320,24 +649,20 @@ def _cluster_vector_drawings(
         b = cl["bbox"]
         w = b[2] - b[0]
         h = b[3] - b[1]
-        if cl["count"] < min_primitives:
+        if not cl.get("confirmed_container") and cl["count"] < min_primitives:
             continue
         if w < min_width_pt or h < min_height_pt:
             continue
-        # Reject clusters that are just page-covering frames
         if w > page_w * 0.94 and h > page_h * 0.85:
             continue
-        # Reject clusters mostly covered by an already-extracted raster image or genuine full table
         if any(_bbox_overlap_ratio(b, ex) > 0.55 for ex in exclude_bboxes):
             continue
-        # Reject pure prose-highlight clusters: check if cluster is dominated by body text
-        clip_rect = fitz.Rect(b[0], b[1], b[2], b[3])
-        clipped_text = page.get_text("text", clip=clip_rect).strip()
-        # A chart/diagram can have axis labels, but a dense multi-sentence text box with
-        # just underlines/boxes (> 450 chars inside small area) is usually styled prose/table
-        area_sq_in = max(0.1, (w / 72.0) * (h / 72.0))
-        if len(clipped_text) > 500 and (len(clipped_text) / area_sq_in) > 120:
-            continue
+        if not cl.get("confirmed_container"):
+            clip_rect = fitz.Rect(b[0], b[1], b[2], b[3])
+            clipped_text = page.get_text("text", clip=clip_rect).strip()
+            area_sq_in = max(0.1, (w / 72.0) * (h / 72.0))
+            if len(clipped_text) > 500 and (len(clipped_text) / area_sq_in) > 120:
+                continue
         valid.append(b)
 
     return valid
@@ -366,15 +691,14 @@ def extract_page_images(
 
     results: list[ExtractedImage] = []
     occupied_bboxes: list[list[float]] = list(exclude_bboxes or [])
-    seen_bbox_keys: set[tuple[int, int, int, int]] = set()
 
-    # 1. Positioned raster images via get_image_info(xrefs=True)
+    # 1. Positioned raster images via get_image_info(xrefs=True), grouping overlapping stacks (IoU >= 0.90)
     try:
         image_infos = page.get_image_info(xrefs=True)
     except Exception:
         image_infos = []
 
-    raster_idx = 0
+    raster_stacks: list[list[dict[str, Any]]] = []
     for info in image_infos:
         xref = int(info.get("xref", 0) or 0)
         if xref <= 0:
@@ -408,17 +732,39 @@ def extract_page_images(
         if area_ratio > 0.92 and page_text_len > 250:
             continue
 
-        bbox_key = (round(bbox[0]), round(bbox[1]), round(bbox[2]), round(bbox[3]))
-        if bbox_key in seen_bbox_keys:
-            continue
-        seen_bbox_keys.add(bbox_key)
+        entry = {"xref": xref, "bbox": bbox, "px_w": px_w, "px_h": px_h}
+        matched_stack: list[dict[str, Any]] | None = None
+        for st in raster_stacks:
+            if _rect_iou(bbox, st[0]["bbox"]) >= 0.90:
+                matched_stack = st
+                break
+        if matched_stack is not None:
+            matched_stack.append(entry)
+        else:
+            raster_stacks.append([entry])
 
+    raster_idx = 0
+    for stack in raster_stacks:
         raster_idx += 1
         stem = assets_dir / f"fig_p{page_num:04d}_{raster_idx:02d}"
-        saved = _save_raster_xref(doc, xref, stem)
-        if saved is None:
-            continue
-        saved_path, saved_w, saved_h = saved
+        bbox = list(stack[0]["bbox"])
+        comp_xrefs: list[int] | None = None
+
+        if len(stack) == 1:
+            saved = _save_raster_xref(doc, int(stack[0]["xref"]), stem)
+            if saved is None:
+                continue
+            saved_path, saved_w, saved_h = saved
+        else:
+            comp = _composite_raster_stack(doc, stack, stem)
+            if comp is None:
+                saved = _save_raster_xref(doc, int(stack[0]["xref"]), stem)
+                if saved is None:
+                    continue
+                saved_path, saved_w, saved_h = saved
+            else:
+                saved_path, saved_w, saved_h, comp_xrefs = comp
+
         if saved_w < min_width_px or saved_h < min_height_px:
             saved_path.unlink(missing_ok=True)
             continue
@@ -432,12 +778,13 @@ def extract_page_images(
                 height=saved_h,
                 aspect_ratio=round(saved_w / max(1, saved_h), 4),
                 source_type="raster",
-                xref=xref,
+                xref=int(stack[0]["xref"]),
+                composited_xrefs=comp_xrefs,
             )
         )
         occupied_bboxes.append(bbox)
 
-    # 2. Vector figures / diagrams rendered cleanly as tight 250 DPI crops
+    # 2. Vector figures / diagrams rendered cleanly as tight 300 DPI crops
     if extract_vectors:
         vector_bboxes = _cluster_vector_drawings(page, occupied_bboxes)
         for v_idx, vbbox in enumerate(vector_bboxes, start=1):
@@ -449,7 +796,7 @@ def extract_page_images(
                 min(page_rect.y1, vbbox[3] + pad),
             )
             try:
-                pix = page.get_pixmap(clip=clip, dpi=250, alpha=False)
+                pix = page.get_pixmap(clip=clip, dpi=300, alpha=False)
             except Exception:
                 continue
             if pix.width < min_width_px or pix.height < min_height_px or _is_uniform_pixmap(pix):
@@ -472,6 +819,87 @@ def extract_page_images(
 
     results.sort(key=lambda img: (round(img.bbox[1] / 6.0), img.bbox[0]))
     return results
+
+
+def extract_page_icons(
+    doc: fitz.Document,
+    page: fitz.Page,
+    page_num: int,
+    assets_dir: Path,
+    exclude_bboxes: list[list[float]] | None = None,
+    min_pt_dim: float = 12.0,
+    max_pt_dim: float = 26.0,
+    min_px_dim: int = 32,
+) -> list[ExtractedIcon]:
+    """Extract small UI icons (12–24pt class, e.g. 20x20pt @ 96x96px) from a PDF page."""
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    page_rect = page.rect
+    ex_boxes = list(exclude_bboxes or [])
+    try:
+        image_infos = page.get_image_info(xrefs=True)
+    except Exception:
+        image_infos = []
+
+    icons: list[ExtractedIcon] = []
+    seen_boxes: list[list[float]] = []
+    icon_idx = 0
+
+    for info in image_infos:
+        xref = int(info.get("xref", 0) or 0)
+        if xref <= 0:
+            continue
+        bbox_raw = info.get("bbox")
+        if not bbox_raw or len(bbox_raw) != 4:
+            continue
+        bbox = [
+            max(float(page_rect.x0), float(bbox_raw[0])),
+            max(float(page_rect.y0), float(bbox_raw[1])),
+            min(float(page_rect.x1), float(bbox_raw[2])),
+            min(float(page_rect.y1), float(bbox_raw[3])),
+        ]
+        pt_w = bbox[2] - bbox[0]
+        pt_h = bbox[3] - bbox[1]
+        if pt_w < min_pt_dim or pt_h < min_pt_dim or pt_w > max_pt_dim or pt_h > max_pt_dim:
+            continue
+        if not (pt_w < 24.0 or pt_h < 24.0):
+            continue
+
+        px_w = int(info.get("width", 0) or 0)
+        px_h = int(info.get("height", 0) or 0)
+        if (px_w > 0 and px_w < min_px_dim) or (px_h > 0 and px_h < min_px_dim):
+            continue
+
+        if any(_rect_iou(bbox, sb) >= 0.90 for sb in seen_boxes):
+            continue
+        if any(_bbox_overlap_ratio(bbox, ex) >= 0.55 for ex in ex_boxes):
+            continue
+
+        seen_boxes.append(bbox)
+        icon_idx += 1
+        stem = assets_dir / f"ico_p{page_num:04d}_{icon_idx:02d}"
+        saved = _save_raster_xref(doc, xref, stem)
+        if saved is None:
+            continue
+        saved_path, saved_w, saved_h = saved
+        if saved_w < min_px_dim or saved_h < min_px_dim:
+            saved_path.unlink(missing_ok=True)
+            continue
+
+        icons.append(
+            ExtractedIcon(
+                asset_path=str(saved_path),
+                page_number=page_num,
+                bbox=bbox,
+                width=saved_w,
+                height=saved_h,
+                pt_width=round(pt_w, 2),
+                pt_height=round(pt_h, 2),
+                xref=xref,
+            )
+        )
+
+    icons.sort(key=lambda ic: (round(ic.bbox[1] / 6.0), ic.bbox[0]))
+    return icons
 
 
 def link_images_to_captions(

@@ -2146,6 +2146,123 @@ class TypstPDFExporter:
                 i += 1
                 continue
 
+            if (
+                layout_mode == "preserve-slide"
+                and allow_slide_split
+                and btype in ("heading", "paragraph", "list")
+                and not blk_fmt.get("is_card")
+                and isinstance(blk_fmt.get("bbox"), (list, tuple))
+                and len(blk_fmt["bbox"]) == 4
+            ):
+                # Pair left-column prose with a right-column vector diagram (+ legend) on the same slide
+                cur_pg = block.source_page
+                vc_idx: int | None = None
+                for look_idx in range(i + 1, min(len(blocks), i + 10)):
+                    lb = blocks[look_idx]
+                    if lb.source_page is not None and cur_pg is not None and lb.source_page != cur_pg:
+                        break
+                    if lb.block_type in ("header", "footer"):
+                        continue
+                    lfmt = lb.formatting or {}
+                    if (
+                        lb.block_type in ("figure", "image")
+                        and str(lfmt.get("source_type") or "") == "vector_crop"
+                        and lb.asset_path
+                    ):
+                        lbb = lfmt.get("bbox")
+                        if isinstance(lbb, (list, tuple)) and len(lbb) == 4 and float(lbb[0]) >= 450.0:
+                            vc_idx = look_idx
+                        break
+                    if lb.block_type in ("figure", "image", "table", "equation", "code") or lfmt.get("is_card"):
+                        break
+
+                if vc_idx is not None:
+                    vc_blk = blocks[vc_idx]
+                    vc_x0 = float((vc_blk.formatting or {}).get("bbox", [0.0])[0])
+                    vc_x1 = float((vc_blk.formatting or {}).get("bbox", [0, 0, 1280])[2])
+                    left_cand = [
+                        b
+                        for b in blocks[i:vc_idx]
+                        if b.block_type not in ("header", "footer")
+                    ]
+                    all_left_of_chart = bool(left_cand) and all(
+                        isinstance((b.formatting or {}).get("bbox"), (list, tuple))
+                        and len((b.formatting or {})["bbox"]) == 4
+                        and float((b.formatting or {})["bbox"][2]) <= vc_x0 - 8.0
+                        for b in left_cand
+                    )
+                    if all_left_of_chart:
+                        right_end = vc_idx + 1
+                        while right_end < len(blocks):
+                            rb = blocks[right_end]
+                            if rb.source_page is not None and cur_pg is not None and rb.source_page != cur_pg:
+                                break
+                            if rb.block_type in ("header", "footer"):
+                                right_end += 1
+                                continue
+                            rbb = (rb.formatting or {}).get("bbox")
+                            if (
+                                rb.block_type in ("paragraph", "caption", "footnote", "citation")
+                                and isinstance(rbb, (list, tuple))
+                                and len(rbb) == 4
+                                and float(rbb[0]) >= vc_x0 - 30.0
+                                and (float(rbb[2]) - float(rbb[0])) <= (vc_x1 - vc_x0 + 80.0)
+                            ):
+                                right_end += 1
+                                continue
+                            break
+
+                        left_body, left_stats = self._render_blocks_typst(
+                            blocks[i:vc_idx],
+                            typ_dir,
+                            skip_cover_blocks=skip_cover_blocks,
+                            failed_math_keys=failed_math_keys,
+                            doc_id=doc_id,
+                            source_pdf_path=source_pdf_path,
+                            fallback_events=fallback_events,
+                            source_sha256=source_sha256,
+                            all_block_ids=all_block_ids,
+                            override_decisions=override_decisions,
+                            layout_mode=layout_mode,
+                            is_slide_deck=is_slide_deck,
+                            content_width_pt=round(content_width_pt * 0.56, 1),
+                            content_height_pt=content_height_pt,
+                            deferred_figures=deferred_figures,
+                            allow_slide_split=False,
+                        )
+                        right_body, right_stats = self._render_blocks_typst(
+                            blocks[vc_idx:right_end],
+                            typ_dir,
+                            skip_cover_blocks=skip_cover_blocks,
+                            failed_math_keys=failed_math_keys,
+                            doc_id=doc_id,
+                            source_pdf_path=source_pdf_path,
+                            fallback_events=fallback_events,
+                            source_sha256=source_sha256,
+                            all_block_ids=all_block_ids,
+                            override_decisions=override_decisions,
+                            layout_mode=layout_mode,
+                            is_slide_deck=is_slide_deck,
+                            content_width_pt=round(content_width_pt * 0.40, 1),
+                            content_height_pt=content_height_pt * 0.86,
+                            deferred_figures=deferred_figures,
+                            allow_slide_split=False,
+                        )
+                        for sub_st in (left_stats, right_stats):
+                            for sk, sv in sub_st.items():
+                                stats[sk] = stats.get(sk, 0) + sv
+                        body_parts.append(
+                            "#block(width: 100%, above: 0.2em, below: 0.7em)[#grid(\n"
+                            "  columns: (1fr, 40%),\n"
+                            "  gutter: 14pt,\n"
+                            "  align: top,\n"
+                            f"  [\n{left_body.strip()}\n  ],\n"
+                            f"  [\n{right_body.strip()}\n  ],\n"
+                            ")]\n"
+                        )
+                        i = right_end
+                        continue
+
             if btype == "heading":
                 txt, is_fallback = self._effective_text(block)
                 if is_fallback:
@@ -2938,13 +3055,43 @@ class TypstPDFExporter:
                             head_part.strip(), inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
                         )
                         body_lines = [ln.strip() for ln in body_part.strip().splitlines() if ln.strip()]
-                        rendered_body_lines = [
-                            _render_rich_text_typst(
+                        raw_line_icons = (cb.formatting or {}).get("line_icons") or []
+                        icon_by_line: dict[int, str] = {}
+                        for li in raw_line_icons:
+                            if not isinstance(li, dict) or not li.get("asset_path"):
+                                continue
+                            staged_ico = self._stage_asset(str(li["asset_path"]), typ_dir)
+                            if staged_ico:
+                                try:
+                                    icon_by_line[int(li["line_index"])] = staged_ico
+                                except (TypeError, ValueError):
+                                    pass
+                        rendered_body_items: list[str] = []
+                        has_inline_icons = False
+                        for l_idx, ln in enumerate(body_lines):
+                            r_ln = _render_rich_text_typst(
                                 ln, inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
                             )
-                            for ln in body_lines
-                        ]
-                        body_typ = "\n#linebreak()\n".join(p for p in rendered_body_lines if p)
+                            if not r_ln:
+                                continue
+                            staged_ico = icon_by_line.get(l_idx)
+                            if staged_ico:
+                                has_inline_icons = True
+                                stats["images_embedded"] += 1
+                                rendered_body_items.append(
+                                    "#grid(columns: (13pt, 1fr), gutter: 5pt, align: horizon, "
+                                    f'image("{escape_typst_string(staged_ico)}", width: 11pt, height: 11pt, fit: "contain"), '
+                                    f"[{r_ln}])"
+                                )
+                            else:
+                                rendered_body_items.append(r_ln)
+                        if has_inline_icons:
+                            body_typ = "\n#v(3pt)\n".join(
+                                (it if it.startswith("#grid(") else f"#block(width: 100%, above: 0.1em, below: 0.1em)[{it}]")
+                                for it in rendered_body_items
+                            )
+                        else:
+                            body_typ = "\n#linebreak()\n".join(rendered_body_items)
                         inner_c = (
                             f'#text(font: ("{self.heading_font}", "DejaVu Sans"), size: {card_head_sz}, weight: "bold", fill: rgb("#2d5be3"))[{head_typ}]'
                             f"\n#v(2.5pt)\n"
@@ -2992,7 +3139,21 @@ class TypstPDFExporter:
                 p_rendered = _render_rich_text_typst(
                     txt, inline_math=blk_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=v_imath, fallback_events=fallback_events, block_id=block.block_id, source_page=block.source_page
                 )
-                if blk_fmt.get("is_callout"):
+                staged_lead_ico = (
+                    self._stage_asset(str(blk_fmt["leading_icon_asset"]), typ_dir)
+                    if blk_fmt.get("leading_icon_asset")
+                    else None
+                )
+                if staged_lead_ico and not blk_fmt.get("is_callout") and not blk_fmt.get("is_blockquote"):
+                    stats["images_embedded"] += 1
+                    body_parts.append(
+                        "#block(width: 100%, above: 0.35em, below: 0.45em)["
+                        "#set par(first-line-indent: 0pt, justify: false)\n"
+                        "#grid(columns: (14pt, 1fr), gutter: 6pt, align: horizon, "
+                        f'image("{escape_typst_string(staged_lead_ico)}", width: 12pt, height: 12pt, fit: "contain"), '
+                        f"[{p_rendered}])]\n"
+                    )
+                elif blk_fmt.get("is_callout"):
                     body_parts.append(
                         '#block(width: 100%, stroke: (left: 2.5pt + rgb("#4b6fd6")), fill: rgb("#f3f6fb"), '
                         "inset: 9pt, radius: 3pt, above: 0.85em, below: 0.9em, breakable: true)["
