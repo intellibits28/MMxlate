@@ -41,6 +41,7 @@ EXIT_PLAN_HASH_MISMATCH = 5
 SUPPORTED_OUTPUT_FORMATS: tuple[str, ...] = ("pdf", "epub", "typst")
 SUPPORTED_PDF_MODES: tuple[str, ...] = ("text", "ocr", "auto")
 SUPPORTED_COLLISION_POLICIES: tuple[str, ...] = ("resume", "skip", "overwrite")
+SUPPORTED_LAYOUT_MODES: tuple[str, ...] = ("preserve-slide", "a4-reflow", "images-separate")
 
 PDF_MODE_TO_OCR: dict[str, str] = {"text": "off", "ocr": "force", "auto": "auto"}
 OCR_TO_PDF_MODE: dict[str, str] = {"off": "text", "force": "ocr", "auto": "auto"}
@@ -1188,6 +1189,124 @@ def resolve_tone_slot(tone_profile: Any, detected: Any) -> dict[str, Any]:
     }
 
 
+def resolve_layout_mode_slot(
+    layout_mode: Optional[str] = None,
+    *,
+    inspection_report: Optional[Mapping[str, Any]] = None,
+    ir: Any = None,
+) -> dict[str, Any]:
+    """Detect landscape slide decks and gate `--layout-mode` before translation."""
+    clean_mode = (layout_mode or "").strip().lower() or None
+
+    report_meta = (inspection_report or {}).get("metadata") or {}
+    ir_meta = (getattr(ir, "metadata", None) or {}) if ir is not None else {}
+    slide_detection = dict(
+        report_meta.get("slide_detection")
+        or ir_meta.get("slide_detection")
+        or {}
+    )
+    if not slide_detection:
+        stats = list((inspection_report or {}).get("page_stats") or [])
+        if stats:
+            ls_cnt = sum(
+                1
+                for s in stats
+                if bool(s.get("is_landscape"))
+                or str(s.get("orientation") or "").lower() == "landscape"
+            )
+            ratio = ls_cnt / max(1, len(stats))
+            slide_detection = {
+                "is_slide_deck": ratio >= 0.70,
+                "landscape_pages": ls_cnt,
+                "portrait_pages": max(0, len(stats) - ls_cnt),
+                "landscape_ratio": round(ratio, 4),
+            }
+
+    is_slide_deck = bool(slide_detection.get("is_slide_deck", False))
+
+    if clean_mode is not None and clean_mode not in SUPPORTED_LAYOUT_MODES:
+        return {
+            "status": "invalid",
+            "value": clean_mode,
+            "is_slide_deck": is_slide_deck,
+            "suggested_default": "preserve-slide" if is_slide_deck else "a4-reflow",
+            "suggested_only": False,
+            "locked": False,
+            "choices": list(SUPPORTED_LAYOUT_MODES),
+            "slide_detection": slide_detection,
+            "error": "invalid_layout_mode",
+            "message": (
+                f"Unsupported --layout-mode {clean_mode!r}. "
+                f"Supported: {', '.join(SUPPORTED_LAYOUT_MODES)}"
+            ),
+        }
+
+    if is_slide_deck:
+        if clean_mode is None:
+            ls_pages = int(slide_detection.get("landscape_pages") or 0)
+            dom_ratio = str(slide_detection.get("dominant_aspect_ratio") or "landscape")
+            vis_inv = slide_detection.get("visual_inventory") or {}
+            rasters = int(vis_inv.get("substantive_rasters") or 0)
+            icons = int(vis_inv.get("small_icons") or 0)
+            vec_pages = list(vis_inv.get("vector_diagram_candidate_pages") or [])
+            return {
+                "status": "ambiguous",
+                "value": None,
+                "is_slide_deck": True,
+                "suggested_default": "preserve-slide",
+                "suggested_only": True,
+                "locked": False,
+                "choices": list(SUPPORTED_LAYOUT_MODES),
+                "slide_detection": slide_detection,
+                "error": "layout_mode_confirmation_required",
+                "message": (
+                    f"Detected landscape slide deck ({ls_pages} landscape slide(s), {dom_ratio}; "
+                    f"visuals: {rasters} raster(s), {icons} icon(s), vector diagrams on pages {vec_pages or 'none'}). "
+                    "Suggested layout: `preserve-slide` (suggestion only, never locked). "
+                    "Choose `--layout-mode preserve-slide | a4-reflow | images-separate`."
+                ),
+            }
+        return {
+            "status": "resolved",
+            "value": clean_mode,
+            "is_slide_deck": True,
+            "suggested_default": "preserve-slide",
+            "suggested_only": False,
+            "locked": False,
+            "choices": list(SUPPORTED_LAYOUT_MODES),
+            "slide_detection": slide_detection,
+            "error": None,
+            "message": f"Slide layout mode confirmed: {clean_mode}",
+        }
+
+    if clean_mode is not None:
+        return {
+            "status": "resolved",
+            "value": clean_mode,
+            "is_slide_deck": False,
+            "suggested_default": "a4-reflow",
+            "suggested_only": False,
+            "locked": False,
+            "choices": list(SUPPORTED_LAYOUT_MODES),
+            "slide_detection": slide_detection,
+            "error": None,
+            "message": f"Layout mode: {clean_mode}",
+        }
+
+    return {
+        "status": "not_applicable",
+        "value": "a4-reflow",
+        "is_slide_deck": False,
+        "suggested_default": "a4-reflow",
+        "suggested_only": False,
+        "locked": False,
+        "choices": list(SUPPORTED_LAYOUT_MODES),
+        "slide_detection": slide_detection,
+        "error": None,
+        "message": "Non-slide document: layout mode defaults to a4-reflow (no prompt needed).",
+    }
+
+
 def compute_plan_hash(plan_payload: Mapping[str, Any]) -> str:
     """Compute deterministic SHA-256 over canonical resolved intake slots & tone config."""
     slots = plan_payload.get("slots") or {}
@@ -1213,6 +1332,7 @@ def compute_plan_hash(plan_payload: Mapping[str, Any]) -> str:
             "pages": (slots.get("scope") or {}).get("pages"),
             "collision": (slots.get("collision") or {}).get("value"),
             "cache_action": (slots.get("collision") or {}).get("cache_action"),
+            "layout_mode": (slots.get("layout_mode") or {}).get("value"),
             "glossary_path": (slots.get("glossary_path") or {}).get("value"),
             "override_glossary_path": (slots.get("glossary_path") or {}).get("override_glossary_path"),
         },
@@ -1242,6 +1362,7 @@ def build_intake_plan(
     pages: Optional[str] = None,
     collision: Optional[str] = None,
     cache_action: Optional[str] = None,
+    layout_mode: Optional[str] = None,
     glossary_path: Optional[str | Path] = None,
     override_glossary_path: Optional[str | Path] = None,
     workspace_dir: Optional[str | Path] = None,
@@ -1328,6 +1449,12 @@ def build_intake_plan(
 
     tone_slot = resolve_tone_slot(tone_profile, detected)
 
+    layout_mode_slot = resolve_layout_mode_slot(
+        layout_mode,
+        inspection_report=report,
+        ir=ir,
+    )
+
     eff_manifest_path: Optional[Path] = (
         Path(manifest_path).expanduser().resolve()
         if manifest_path
@@ -1370,6 +1497,7 @@ def build_intake_plan(
         blocks=ir_blocks if block_map_hash is None else None,
         block_map_hash=block_map_hash,
         extractor_version=extractor_version,
+        layout_mode=layout_mode_slot.get("value"),
     )
     cache_comparison: Optional[dict[str, Any]] = None
     if candidate_db_for_fp is not None and candidate_db_for_fp.exists():
@@ -1403,6 +1531,7 @@ def build_intake_plan(
         "collision": collision_slot,
         "glossary_path": glossary_slot,
         "tone": tone_slot,
+        "layout_mode": layout_mode_slot,
     }
 
     slot_errors: list[dict[str, Any]] = []
@@ -1576,6 +1705,21 @@ def build_intake_plan(
             }
         )
 
+    if layout_mode_slot.get("status") not in {"resolved", "not_applicable"}:
+        clarifications.append(
+            {
+                "id": "layout_mode_confirmation",
+                "reason": layout_mode_slot.get("error") or "layout_mode_confirmation_required",
+                "question": layout_mode_slot.get("message"),
+                "proposed_default": {
+                    "layout_mode": layout_mode_slot.get("suggested_default", "preserve-slide"),
+                    "suggested_only": True,
+                },
+                "choices": list(SUPPORTED_LAYOUT_MODES),
+                "slide_detection": layout_mode_slot.get("slide_detection") or {},
+            }
+        )
+
     slots_ready = len(slot_errors) == 0
     resolved_db_path = collision_slot.get("db_path")
     plan: dict[str, Any] = {
@@ -1592,6 +1736,7 @@ def build_intake_plan(
         "notes_mode": notes_mode,
         "detected_document_type": detected.to_dict(),
         "resolved_tone": tone_profile.to_dict(),
+        "slide_detection": layout_mode_slot.get("slide_detection") or {},
         "cache_fingerprint": cache_comparison or {
             "has_existing_state": False,
             "exact_match": False,
@@ -1614,6 +1759,7 @@ def build_intake_plan(
             "pdf_mode": pdf_mode_slot.get("value"),
             "collision": collision_slot.get("value"),
             "cache_action": collision_slot.get("cache_action"),
+            "layout_mode": layout_mode_slot.get("value"),
             "glossary_path": glossary_slot.get("value"),
             "tone": tone_profile.preset_id,
             "notes_mode": notes_mode,
@@ -1684,6 +1830,7 @@ def save_manifest_run(
     eff_doc_id = doc_id or plan.get("doc_id") or existing.get("doc_id")
     eff_db_path = str(db_path) if db_path else (plan.get("db_path") or existing.get("db_path"))
     col_slot = (plan.get("slots") or {}).get("collision") or {}
+    layout_slot = (plan.get("slots") or {}).get("layout_mode") or {}
     plan_fp_cur = (plan.get("cache_fingerprint") or {}).get("current")
     eff_run_fp = dict(fingerprint) if fingerprint is not None else (
         dict(plan_fp_cur) if isinstance(plan_fp_cur, Mapping) else existing.get("fingerprint")
@@ -1708,6 +1855,7 @@ def save_manifest_run(
         "slot_errors": list(plan.get("slot_errors") or []),
         "warnings": list(plan.get("warnings") or []),
         "resolved_tone": plan.get("resolved_tone"),
+        "layout_mode": layout_slot.get("value") or existing.get("layout_mode"),
         "cache_action": col_slot.get("cache_action") or existing.get("cache_action"),
         "fingerprint": eff_run_fp,
         "output_sha256": output_sha256 or existing.get("output_sha256"),
@@ -1731,6 +1879,7 @@ def save_manifest_run(
             "glossary_hash": fingerprint.get("glossary_hash"),
             "tone_profile": fingerprint.get("tone_profile") or {},
             "block_map_hash": fingerprint.get("block_map_hash"),
+            "layout_mode": fingerprint.get("layout_mode"),
             "lifecycle_state": lifecycle_state or status,
             "output_sha256": eff_out_sha,
             "validation_status": (
@@ -1858,7 +2007,7 @@ def format_intake_prompt(plan: Mapping[str, Any]) -> str:
     slots = plan.get("slots") or {}
     if slots:
         lines.append("\nPre-Flight Slot Validation:")
-        for key in ("source_path", "output_path", "pdf_mode", "scope", "collision", "glossary_path", "tone"):
+        for key in ("source_path", "output_path", "pdf_mode", "scope", "collision", "layout_mode", "glossary_path", "tone"):
             slot = slots.get(key) or {}
             lines.append(f"  - {key:<14}: [{slot.get('status', 'unknown')}] {slot.get('message') or slot.get('value')}")
 

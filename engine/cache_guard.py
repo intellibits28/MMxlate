@@ -38,6 +38,7 @@ FINGERPRINT_FIELDS: tuple[str, ...] = (
     "glossary_hash",
     "tone_profile",
     "block_map_hash",
+    "layout_mode",
 )
 
 _EPUB_PARSER_VERSION = "1.0.0"
@@ -189,8 +190,9 @@ def compute_current_fingerprint(
     blocks: Optional[Sequence[Any]] = None,
     block_map_hash: Optional[str] = None,
     extractor_version: Optional[str] = None,
+    layout_mode: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Assemble the 5-dimension fingerprint dictionary for a planned/active run."""
+    """Assemble the canonical fingerprint dictionary for a planned/active run."""
     eff_extractor = (
         normalize_extractor_version(extractor_version, source_format)
         if extractor_version
@@ -204,12 +206,14 @@ def compute_current_fingerprint(
         if blocks is not None
         else (str(block_map_hash or "") or None)
     )
+    clean_layout = str(layout_mode).strip().lower() if layout_mode else None
     return {
         "source_sha256": str(source_sha256 or "") or None,
         "extractor_version": eff_extractor,
         "glossary_hash": eff_glossary,
         "tone_profile": normalize_tone_fingerprint(tone_profile),
         "block_map_hash": eff_block_map,
+        "layout_mode": clean_layout or None,
     }
 
 
@@ -280,6 +284,7 @@ def inspect_existing_db_state(
             "glossary_hash": None,
             "tone_profile": {},
             "block_map_hash": None,
+            "layout_mode": None,
         },
         "db_block_map_hash": None,
         "sidecar_block_map_hash": None,
@@ -400,6 +405,11 @@ def inspect_existing_db_state(
     merged_tone = db_meta_fp.get("tone_profile") or normalize_tone_fingerprint(
         effective_sidecar.get("tone_profile") or latest_run.get("resolved_tone")
     )
+    run_layout = (
+        effective_sidecar.get("layout_mode")
+        or latest_run.get("layout_mode")
+        or ((latest_run.get("slots") or {}).get("layout_mode") or {}).get("value")
+    )
     merged_fp = {
         "source_sha256": db_meta_fp.get("source_sha256")
         or (str(effective_sidecar.get("source_sha256") or "") or None),
@@ -409,6 +419,7 @@ def inspect_existing_db_state(
         or (str(effective_sidecar.get("glossary_hash") or "") or None),
         "tone_profile": merged_tone,
         "block_map_hash": result["db_block_map_hash"] or sidecar_bmap,
+        "layout_mode": str(run_layout).strip().lower() if run_layout else None,
     }
     result["stored_fingerprint"] = merged_fp
 
@@ -496,6 +507,13 @@ def compare_cache_fingerprints(
                 "stored": sidecar_bmap,
                 "reason": "sidecar_db_block_map_drift",
             }
+
+        # 6. layout_mode (when stored in sidecar manifest and current explicit/resolved layout_mode differs)
+        cur_layout = str(current.get("layout_mode") or "").strip().lower() or None
+        sto_layout = str(stored.get("layout_mode") or "").strip().lower() or None
+        if cur_layout and sto_layout and cur_layout != sto_layout:
+            mismatched_fields.append("layout_mode")
+            diffs["layout_mode"] = {"expected": cur_layout, "stored": sto_layout}
 
     return {
         "has_existing_state": has_state,
