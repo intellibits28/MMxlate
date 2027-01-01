@@ -88,6 +88,12 @@ DEFAULT_FONT_PATHS: tuple[str, ...] = get_default_font_paths()
 
 # Max usable content width on A4 (595.28pt) with 2.2cm (62.36pt) left+right margins -> ~470pt
 _MAX_CONTENT_WIDTH_PT = 465.0
+# Usable printable body height on A4 (841.89pt - 2*62.36pt - header/footer)
+_A4_PRINTABLE_BODY_HEIGHT_PT = 695.0
+# Slide paired image cap in a4-reflow mode (<= 38% of A4 printable body height -> ~257pt)
+_A4_PAIRED_IMAGE_MAX_HEIGHT_RATIO = 0.37
+
+VALID_LAYOUT_MODES = ("preserve-slide", "a4-reflow", "images-separate")
 
 _LIST_BULLET_RE = re.compile(r"^\s*([•◦▪▸►–—\-\*☐☑✓])\s+(.*)$")
 _LIST_ORDERED_RE = re.compile(
@@ -944,6 +950,7 @@ class ExportResult:
     math_status_counts: dict[str, int] = field(default_factory=dict)
     override_decisions: list[dict[str, Any]] = field(default_factory=list)
     delivery_action: str = "written"
+    layout_mode: str = "a4-reflow"
 
 
 def _filter_active_notes(
@@ -1624,17 +1631,274 @@ class TypstPDFExporter:
                     return re.sub(r"\s+", " ", txt).strip()
         return (chapter.title or chapter.chapter_id).strip()
 
+    @staticmethod
+    def _normalize_layout_mode(layout_mode: str | None) -> str:
+        """Validate and normalize --layout-mode (defaults to 'a4-reflow')."""
+        norm = (layout_mode or "a4-reflow").strip().lower()
+        if norm not in VALID_LAYOUT_MODES:
+            raise ValueError(
+                f"Unsupported layout_mode {layout_mode!r}; expected one of: {', '.join(VALID_LAYOUT_MODES)}"
+            )
+        return norm
+
+    @staticmethod
+    def _parse_aspect_ratio_value(raw_ratio: Any, dom_sz: Any) -> tuple[float, str]:
+        """Parse float aspect ratio + label from Stage 1 `slide_detection` or `dominant_size_pt`."""
+        label = raw_ratio if isinstance(raw_ratio, str) and raw_ratio.strip() else "16:9"
+        if isinstance(raw_ratio, (int, float)) and float(raw_ratio) > 0:
+            return float(raw_ratio), label
+        if isinstance(dom_sz, (list, tuple)) and len(dom_sz) == 2:
+            try:
+                dw, dh = float(dom_sz[0] or 0), float(dom_sz[1] or 0)
+                if dw > 0 and dh > 0:
+                    return round(dw / dh, 4), label
+            except (TypeError, ValueError):
+                pass
+        if isinstance(raw_ratio, str) and ":" in raw_ratio:
+            parts = raw_ratio.split(":", 1)
+            try:
+                rw, rh = float(parts[0].strip()), float(parts[1].strip())
+                if rw > 0 and rh > 0:
+                    return round(rw / rh, 4), raw_ratio.strip()
+            except (TypeError, ValueError):
+                pass
+        return round(16.0 / 9.0, 4), label
+
+    @classmethod
+    def _detect_slide_geometry(cls, ir: DocumentIR) -> dict[str, Any]:
+        """Resolve slide detection and dominant page geometry without mutating IR or DB."""
+        meta = ir.metadata or {}
+        slide_det = meta.get("slide_detection")
+        if isinstance(slide_det, dict) and (
+            "is_slide_deck" in slide_det or "dominant_size_pt" in slide_det
+        ):
+            dom_sz = slide_det.get("dominant_size_pt") or [1280.0, 720.0]
+            raw_ratio = slide_det.get("dominant_aspect_ratio")
+            ratio_f, ratio_lbl = cls._parse_aspect_ratio_value(raw_ratio, dom_sz)
+            return {
+                "is_slide_deck": bool(slide_det.get("is_slide_deck", False)),
+                "dominant_size_pt": list(dom_sz),
+                "dominant_aspect_ratio": ratio_f,
+                "dominant_aspect_label": str(slide_det.get("dominant_aspect_label") or ratio_lbl),
+            }
+
+        src_path_raw = getattr(ir, "source_path", None)
+        if src_path_raw and getattr(ir, "source_format", "") == "pdf":
+            src_pdf = Path(str(src_path_raw)).expanduser()
+            if src_pdf.is_file():
+                try:
+                    from parsers.pdf import inspect_pdf_visual_inventory
+
+                    inv = inspect_pdf_visual_inventory(src_pdf)
+                    dom_sz = inv.get("dominant_size_pt") or [1280.0, 720.0]
+                    raw_ratio = inv.get("dominant_aspect_ratio")
+                    ratio_f, ratio_lbl = cls._parse_aspect_ratio_value(raw_ratio, dom_sz)
+                    return {
+                        "is_slide_deck": bool(inv.get("is_slide_deck", False)),
+                        "dominant_size_pt": list(dom_sz),
+                        "dominant_aspect_ratio": ratio_f,
+                        "dominant_aspect_label": str(inv.get("dominant_aspect_label") or ratio_lbl),
+                    }
+                except Exception as exc:
+                    logger.debug("Read-only slide geometry probe failed for %s: %s", src_pdf, exc)
+
+        return {
+            "is_slide_deck": False,
+            "dominant_size_pt": [1280.0, 720.0],
+            "dominant_aspect_ratio": round(16.0 / 9.0, 4),
+            "dominant_aspect_label": "16:9",
+        }
+
+    @staticmethod
+    def _compute_slide_page_size_mm(slide_geom: dict[str, Any]) -> tuple[float, float, float, float]:
+        """Compute (width_mm, height_mm, printable_width_pt, printable_height_pt) for landscape slides."""
+        ratio = float(slide_geom.get("dominant_aspect_ratio") or 0.0)
+        if ratio <= 0:
+            dom_sz = slide_geom.get("dominant_size_pt") or [1280.0, 720.0]
+            if isinstance(dom_sz, (list, tuple)) and len(dom_sz) == 2 and float(dom_sz[1] or 0) > 0:
+                ratio = float(dom_sz[0]) / float(dom_sz[1])
+            else:
+                ratio = 16.0 / 9.0
+
+        if ratio >= 1.55:
+            width_mm = 297.0
+            height_mm = round(width_mm / min(ratio, 2.1), 1)
+        elif ratio >= 1.15:
+            width_mm = 280.0
+            height_mm = round(width_mm / ratio, 1)
+        else:
+            width_mm = 297.0
+            height_mm = 167.1
+
+        # Slide margins: top 0.95cm, bottom 1.05cm, left 1.35cm, right 1.35cm -> h_margin=27mm, v_margin=20mm
+        printable_w_pt = max(200.0, (width_mm - 27.0) * 72.0 / 25.4)
+        printable_h_pt = max(160.0, (height_mm - 20.0) * 72.0 / 25.4)
+        return width_mm, height_mm, round(printable_w_pt, 1), round(printable_h_pt, 1)
+
+    @staticmethod
+    def _block_image_aspect_ratio(block: ContentBlock) -> float | None:
+        """Infer visual width/height aspect ratio from pixels, formatting, or source bbox."""
+        fmt = block.formatting or {}
+        try:
+            pw = float(fmt.get("width") or 0)
+            ph = float(fmt.get("height") or 0)
+            if pw > 0 and ph > 0:
+                return pw / ph
+        except (TypeError, ValueError):
+            pass
+        try:
+            ar = float(fmt.get("aspect_ratio") or 0)
+            if ar > 0:
+                return ar
+        except (TypeError, ValueError):
+            pass
+        bbox = fmt.get("bbox")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                bw = float(bbox[2]) - float(bbox[0])
+                bh = float(bbox[3]) - float(bbox[1])
+                if bw > 0 and bh > 0:
+                    return bw / bh
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def _compute_bounded_image_dims(
+        self,
+        block: ContentBlock,
+        *,
+        max_width_pt: float,
+        max_height_pt: float,
+    ) -> tuple[str, str]:
+        """Compute proportional `(width_expr, height_expr)` obeying strict width and height caps."""
+        fmt = block.formatting or {}
+        ar = self._block_image_aspect_ratio(block)
+        natural_w = max_width_pt
+        bbox = fmt.get("bbox")
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                bw = float(bbox[2]) - float(bbox[0])
+                if bw > 20.0:
+                    natural_w = bw
+            except (TypeError, ValueError):
+                pass
+        else:
+            try:
+                px_w = float(fmt.get("width", 0) or 0)
+                dpi = float(fmt.get("ocr_dpi") or fmt.get("dpi") or 0)
+                if px_w > 0 and dpi > 0:
+                    natural_w = (px_w * 72.0) / dpi
+            except (TypeError, ValueError):
+                pass
+
+        if ar and ar > 0:
+            w = min(max_width_pt, max(60.0, natural_w))
+            h = w / ar
+            if h > max_height_pt:
+                h = max_height_pt
+                w = min(max_width_pt, h * ar)
+            return f"{w:.1f}pt", f"{h:.1f}pt"
+        return f"{max_width_pt:.1f}pt", f"{max_height_pt:.1f}pt"
+
+    def _render_visuals_appendix_typst(
+        self,
+        deferred_figures: list[dict[str, Any]],
+        *,
+        heading_level: int = 1,
+    ) -> str:
+        """Render all deferred slide/document figures in a structured A4 Visuals Appendix."""
+        if not deferred_figures:
+            return ""
+        h_eq = "=" * max(1, min(4, heading_level))
+        lines: list[str] = [
+            f"{h_eq} ပုံများ နောက်ဆက်တွဲ (Visuals Appendix)",
+            "",
+            "#set par(first-line-indent: 0pt, justify: false)",
+            escape_typst_content(
+                "စာသားစီးဆင်းမှု သန့်ရှင်းစေရန် ဤနောက်ဆက်တွဲအပိုင်းတွင် မူရင်းစာမျက်နှာအလိုက် ပုံများနှင့် ဇယားကွက်များကို စုစည်းဖော်ပြထားပါသည်။"
+            ),
+            "#v(0.5em)",
+        ]
+        for fig in deferred_figures:
+            fig_num = int(fig["fig_num"])
+            pg = fig.get("source_page")
+            pg_label = f"စာမျက်နှာ {pg}" if pg is not None else "စာမျက်နှာ N/A"
+            rel_asset = str(fig["rel_asset"])
+            w_expr = str(fig["width_expr"])
+            h_expr = str(fig["height_expr"])
+            caption_rendered = str(fig.get("caption_rendered") or "").strip()
+            cap_arg = ""
+            if caption_rendered:
+                cap_arg = (
+                    ",\n  supplement: none,\n  numbering: none,"
+                    f"\n  caption: figure.caption(separator: none)[#text(size: 9.2pt, fill: luma(75))[{caption_rendered}]]"
+                )
+            label_text = f"ပုံ {fig_num} — မူရင်း {pg_label} မှ ရုပ်ပုံအချက်အလက်"
+            lines.append(
+                "#block(width: 100%, breakable: false, above: 0.7em, below: 1.0em, "
+                'stroke: (left: 2pt + luma(205)), inset: (left: 8pt, y: 4pt))[\n'
+                "  #set par(first-line-indent: 0pt, justify: false)\n"
+                f'  #text(font: ("Pyidaungsu", "{self.heading_font}", "Noto Sans Myanmar", "DejaVu Sans"), size: 9.8pt, weight: "bold")[{escape_typst_content(label_text)}]\n'
+                "  #v(0.35em)\n"
+                f'  #figure(\n    image("{escape_typst_string(rel_asset)}", width: {w_expr}, height: {h_expr}, fit: "contain"){cap_arg}\n  )\n'
+                "]\n"
+            )
+        return "\n".join(lines)
+
     def _build_preamble_typst(
         self,
         doc_title: str,
         subtitle: str | None = None,
         include_toc: bool = False,
+        *,
+        layout_mode: str = "a4-reflow",
+        slide_page_size_mm: tuple[float, float] | None = None,
     ) -> str:
         """Build Typst document metadata, Myanmar typography rules, banner, and optional TOC."""
         header_title = doc_title
         if len(header_title) > 85:
             cut = header_title[:85].rsplit(" ", 1)[0].strip()
             header_title = (cut if len(cut) >= 20 else header_title[:85]) + "…"
+
+        if layout_mode == "preserve-slide":
+            w_mm, h_mm = slide_page_size_mm or (297.0, 167.1)
+            return "\n".join(
+                [
+                    "// Auto-generated by Agy Document Translator (Typst Myanmar Slide Exporter)",
+                    f'#set document(title: "{escape_typst_string(doc_title)}", author: "Agy Document Translator")',
+                    "#set page(",
+                    f"  width: {w_mm:.1f}mm,",
+                    f"  height: {h_mm:.1f}mm,",
+                    "  margin: (top: 0.95cm, bottom: 1.05cm, left: 1.35cm, right: 1.35cm),",
+                    "  header: align(right, text(size: 7.5pt, fill: luma(125))["
+                    + escape_typst_content(header_title)
+                    + "]),",
+                    '  footer: align(center, context text(size: 7.5pt, fill: luma(125))[#counter(page).display("1 / 1", both: true)]),',
+                    ")",
+                    "#set text(",
+                    f'  font: ("Pyidaungsu", "{self.body_font}", "Noto Sans Myanmar", "Noto Serif", "DejaVu Serif"),',
+                    "  size: 9.2pt,",
+                    '  lang: "my",',
+                    ")",
+                    '#set par(leading: 0.92em, spacing: 0.80em, first-line-indent: 0pt, justify: false, linebreaks: "optimized")',
+                    "#show outline.entry: set text(size: 9pt)",
+                    "#show outline.entry: set par(first-line-indent: 0pt, justify: false, leading: 0.85em)",
+                    "#show heading: set par(first-line-indent: 0pt, justify: false, leading: 0.95em)",
+                    "#show table: set par(first-line-indent: 0pt, justify: false)",
+                    "#show raw: set par(first-line-indent: 0pt, justify: false)",
+                    "#show list: set par(first-line-indent: 0pt, justify: false)",
+                    "#show enum: set par(first-line-indent: 0pt, justify: false)",
+                    f'#show heading: set text(font: ("Pyidaungsu", "{self.heading_font}", "Noto Sans Myanmar", "DejaVu Sans"), weight: "bold", fill: rgb("#1a202c"))',
+                    "#show heading.where(level: 1): set text(size: 13.5pt)",
+                    "#show heading.where(level: 2): set text(size: 11.5pt)",
+                    "#show heading.where(level: 3): set text(size: 10.0pt)",
+                    "#show heading.where(level: 4): set text(size: 9.5pt)",
+                    "#show heading: set block(above: 0.85em, below: 0.72em, sticky: true)",
+                    '#show math.equation: set text(font: ("New Computer Modern Math", "STIX Two Math", "DejaVu Math TeX Gyre"), fallback: true)',
+                    f'#show raw: set text(font: ("{self.mono_font}", "DejaVu Sans Mono"), size: 8.4pt)',
+                    "",
+                ]
+            )
 
         header_lines = [
             "// Auto-generated by Agy Document Translator (Typst Myanmar Exporter)",
@@ -1775,6 +2039,13 @@ class TypstPDFExporter:
         source_sha256: str | None = None,
         all_block_ids: list[str] | None = None,
         override_decisions: list[dict[str, Any]] | None = None,
+        *,
+        layout_mode: str = "a4-reflow",
+        is_slide_deck: bool = False,
+        content_width_pt: float = _MAX_CONTENT_WIDTH_PT,
+        content_height_pt: float = _A4_PRINTABLE_BODY_HEIGHT_PT,
+        deferred_figures: list[dict[str, Any]] | None = None,
+        allow_slide_split: bool = True,
     ) -> tuple[str, dict[str, int]]:
         """Render a list of ordered ContentBlocks into Typst body markup + stats."""
         body_parts: list[str] = []
@@ -1825,6 +2096,19 @@ class TypstPDFExporter:
             if rel:
                 stats["inline_math_images_embedded"] += 1
             return rel
+
+        text_pages_in_scope = {
+            b.source_page
+            for b in blocks
+            if b.source_page is not None
+            and b.block_type in ("heading", "paragraph", "list", "table", "footnote", "citation")
+            and bool((b.translated_text or b.source_text or "").strip())
+        }
+        has_any_text_in_scope = any(
+            b.block_type in ("heading", "paragraph", "list", "table", "footnote", "citation")
+            and bool((b.translated_text or b.source_text or "").strip())
+            for b in blocks
+        )
 
         i = 0
         while i < len(blocks):
@@ -1887,8 +2171,9 @@ class TypstPDFExporter:
             if btype in ("figure", "image"):
                 rel_asset = self._stage_asset(block.asset_path or "", typ_dir)
                 if rel_asset:
-                    width_expr = self._compute_image_width_expr(block, is_equation=False)
                     caption_arg = ""
+                    caption_rendered = ""
+                    next_after_img = i + 1
                     if i + 1 < len(blocks) and blocks[i + 1].block_type == "caption":
                         cap_blk = blocks[i + 1]
                         cap_txt, cap_fb = self._effective_text(cap_blk)
@@ -1897,21 +2182,223 @@ class TypstPDFExporter:
                         if cap_txt:
                             cap_imath = (cap_blk.formatting or {}).get("inline_math")
                             cap_v_imath = v_imath_by_block.get(cap_blk.block_id, {})
-                            cap_rendered = _render_rich_text_typst(
+                            caption_rendered = _render_rich_text_typst(
                                 cap_txt, inline_math=cap_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=cap_v_imath, fallback_events=fallback_events, block_id=cap_blk.block_id, source_page=cap_blk.source_page
                             )
                             caption_arg = (
                                 ",\n  supplement: none,\n  numbering: none,"
-                                f"\n  caption: figure.caption(separator: none)[#text(size: 9.2pt, fill: luma(75))[{cap_rendered}]]"
+                                f"\n  caption: figure.caption(separator: none)[#text(size: 9.2pt, fill: luma(75))[{caption_rendered}]]"
                             )
                             stats["blocks_rendered"] += 1
-                            i += 1
+                            next_after_img = i + 2
 
+                    is_paired_with_text = (
+                        (block.source_page in text_pages_in_scope)
+                        if block.source_page is not None
+                        else has_any_text_in_scope
+                    )
+
+                    if layout_mode == "images-separate":
+                        if deferred_figures is not None:
+                            fig_num = len(deferred_figures) + 1
+                            w_expr, h_expr = self._compute_bounded_image_dims(
+                                block,
+                                max_width_pt=450.0,
+                                max_height_pt=280.0,
+                            )
+                            deferred_figures.append(
+                                {
+                                    "fig_num": fig_num,
+                                    "source_page": block.source_page,
+                                    "rel_asset": rel_asset,
+                                    "width_expr": w_expr,
+                                    "height_expr": h_expr,
+                                    "caption_rendered": caption_rendered,
+                                }
+                            )
+                        else:
+                            fig_num = stats["images_embedded"] + 1
+                        pg_suffix = f" — စာမျက်နှာ {block.source_page}" if block.source_page is not None else ""
+                        marker_label = f"[ပုံ {fig_num}{pg_suffix}]"
+                        marker_body = f'#text(weight: "bold", fill: rgb("#2d5be3"))[{escape_typst_content(marker_label)}]'
+                        if caption_rendered:
+                            marker_body += f" #text(size: 9.2pt, fill: luma(75))[— {caption_rendered}]"
+                        body_parts.append(
+                            '#block(width: 100%, above: 0.55em, below: 0.65em, '
+                            'stroke: (left: 2pt + rgb("#4b6fd6")), fill: rgb("#f6f8fc"), '
+                            "inset: (x: 8pt, y: 5pt), radius: 2pt)["
+                            "#set par(first-line-indent: 0pt, justify: false)\n"
+                            f"{marker_body}]\n"
+                        )
+                        stats["blocks_rendered"] += 1
+                        stats["images_embedded"] += 1
+                        i = next_after_img
+                        continue
+
+                    if layout_mode == "preserve-slide":
+                        img_ar = self._block_image_aspect_ratio(block)
+                        if allow_slide_split and is_paired_with_text and img_ar is not None and img_ar < 0.95:
+                            side_blocks: list[ContentBlock] = []
+                            k = next_after_img
+                            while k < len(blocks):
+                                nb = blocks[k]
+                                if nb.source_page is not None and block.source_page is not None and nb.source_page != block.source_page:
+                                    break
+                                if nb.block_type in ("header", "footer"):
+                                    k += 1
+                                    continue
+                                if nb.block_type in ("figure", "image") or (nb.formatting or {}).get("is_card"):
+                                    break
+                                side_blocks.append(nb)
+                                k += 1
+                            if side_blocks:
+                                left_col_w = round(content_width_pt * 0.34, 1)
+                                left_max_h = round(min(content_height_pt * 0.88, 365.0), 1)
+                                lw_expr, lh_expr = self._compute_bounded_image_dims(
+                                    block,
+                                    max_width_pt=left_col_w,
+                                    max_height_pt=left_max_h,
+                                )
+                                sub_body, sub_stats = self._render_blocks_typst(
+                                    side_blocks,
+                                    typ_dir,
+                                    skip_cover_blocks=skip_cover_blocks,
+                                    failed_math_keys=failed_math_keys,
+                                    doc_id=doc_id,
+                                    source_pdf_path=source_pdf_path,
+                                    fallback_events=fallback_events,
+                                    source_sha256=source_sha256,
+                                    all_block_ids=all_block_ids,
+                                    override_decisions=override_decisions,
+                                    layout_mode=layout_mode,
+                                    is_slide_deck=is_slide_deck,
+                                    content_width_pt=round(content_width_pt * 0.62, 1),
+                                    content_height_pt=content_height_pt,
+                                    deferred_figures=deferred_figures,
+                                    allow_slide_split=False,
+                                )
+                                for sk, sv in sub_stats.items():
+                                    stats[sk] = stats.get(sk, 0) + sv
+                                body_parts.append(
+                                    "#grid(\n"
+                                    "  columns: (34%, 1fr),\n"
+                                    "  gutter: 14pt,\n"
+                                    "  align: top,\n"
+                                    f'  [#figure(\n    image("{escape_typst_string(rel_asset)}", width: {lw_expr}, height: {lh_expr}, fit: "contain"){caption_arg}\n  )],\n'
+                                    f"  [\n{sub_body.strip()}\n  ],\n"
+                                    ")\n"
+                                )
+                                stats["blocks_rendered"] += 1
+                                stats["images_embedded"] += 1
+                                i = k
+                                continue
+
+                        slide_img_max_h = content_height_pt * (0.50 if is_paired_with_text else 0.84)
+                        slide_img_max_w = content_width_pt * 0.94
+                        sw_expr, sh_expr = self._compute_bounded_image_dims(
+                            block,
+                            max_width_pt=slide_img_max_w,
+                            max_height_pt=slide_img_max_h,
+                        )
+                        body_parts.append(
+                            "#block(width: 100%, above: 0.3em, below: 0.55em)[#align(center)[#figure(\n"
+                            f'  image("{escape_typst_string(rel_asset)}", width: {sw_expr}, height: {sh_expr}, fit: "contain"){caption_arg}\n'
+                            ")]]\n"
+                        )
+                        stats["blocks_rendered"] += 1
+                        stats["images_embedded"] += 1
+                        i = next_after_img
+                        continue
+
+                    if is_slide_deck and is_paired_with_text:
+                        paired_max_h = _A4_PRINTABLE_BODY_HEIGHT_PT * _A4_PAIRED_IMAGE_MAX_HEIGHT_RATIO
+                        aw_expr, ah_expr = self._compute_bounded_image_dims(
+                            block,
+                            max_width_pt=_MAX_CONTENT_WIDTH_PT,
+                            max_height_pt=paired_max_h,
+                        )
+                        fig_markup = (
+                            '#align(center)[#figure(\n'
+                            f'  image("{escape_typst_string(rel_asset)}", width: {aw_expr}, height: {ah_expr}, fit: "contain"){caption_arg}\n'
+                            ")]"
+                        )
+                        pair_slice: list[ContentBlock] = []
+                        pair_chars = 0
+                        has_heading_in_pair = False
+                        k = next_after_img
+                        while k < len(blocks) and len(pair_slice) < 3:
+                            nb = blocks[k]
+                            if nb.source_page is not None and block.source_page is not None and nb.source_page != block.source_page:
+                                break
+                            if nb.block_type in ("header", "footer"):
+                                k += 1
+                                continue
+                            if nb.block_type not in ("heading", "paragraph", "list", "footnote", "citation") or (nb.formatting or {}).get("is_card"):
+                                break
+                            if nb.block_id in v_tables or nb.block_id in v_markup or nb.block_id in v_merged:
+                                break
+                            ntxt = (nb.translated_text or nb.source_text or "").strip()
+                            if pair_slice and pair_chars + len(ntxt) > 550:
+                                break
+                            pair_slice.append(nb)
+                            pair_chars += len(ntxt)
+                            if nb.block_type == "heading":
+                                has_heading_in_pair = True
+                            k += 1
+                            if len(pair_slice) >= 2 and has_heading_in_pair:
+                                break
+                            if not has_heading_in_pair and len(pair_slice) >= 1 and pair_chars >= 220:
+                                break
+
+                        if pair_slice:
+                            sub_body, sub_stats = self._render_blocks_typst(
+                                pair_slice,
+                                typ_dir,
+                                skip_cover_blocks=skip_cover_blocks,
+                                failed_math_keys=failed_math_keys,
+                                doc_id=doc_id,
+                                source_pdf_path=source_pdf_path,
+                                fallback_events=fallback_events,
+                                source_sha256=source_sha256,
+                                all_block_ids=all_block_ids,
+                                override_decisions=override_decisions,
+                                layout_mode=layout_mode,
+                                is_slide_deck=is_slide_deck,
+                                content_width_pt=content_width_pt,
+                                content_height_pt=content_height_pt,
+                                deferred_figures=deferred_figures,
+                                allow_slide_split=False,
+                            )
+                            for sk, sv in sub_stats.items():
+                                stats[sk] = stats.get(sk, 0) + sv
+                            body_parts.append(
+                                "#block(width: 100%, breakable: false, above: 0.65em, below: 0.85em)[\n"
+                                f"{fig_markup}\n"
+                                "#v(0.55em)\n"
+                                f"{sub_body.strip()}\n"
+                                "]\n"
+                            )
+                            stats["blocks_rendered"] += 1
+                            stats["images_embedded"] += 1
+                            i = k
+                            continue
+
+                        body_parts.append(
+                            f"#block(width: 100%, above: 0.65em, below: 0.85em)[{fig_markup}]\n"
+                        )
+                        stats["blocks_rendered"] += 1
+                        stats["images_embedded"] += 1
+                        i = next_after_img
+                        continue
+
+                    width_expr = self._compute_image_width_expr(block, is_equation=False)
                     body_parts.append(
                         f'#block(width: 100%, above: 1.0em, below: 1.25em)[#figure(\n  image("{escape_typst_string(rel_asset)}", width: {width_expr}){caption_arg}\n)]\n'
                     )
                     stats["blocks_rendered"] += 1
                     stats["images_embedded"] += 1
+                    i = next_after_img
+                    continue
                 i += 1
                 continue
 
@@ -2099,7 +2586,7 @@ class TypstPDFExporter:
                     has_header_row = bool(blk_fmt.get("has_header_row", True))
                     math_cell_typst = blk_fmt.get("math_cell_typst") or {}
                     math_cells = blk_fmt.get("math_cell_assets") or {}
-                    max_cell_pt = max(60.0, (_MAX_CONTENT_WIDTH_PT / col_count) - 12.0)
+                    max_cell_pt = max(60.0, (content_width_pt / col_count) - 12.0)
 
                     # Proportional column weights so narrow columns (Op, f(x)) don't waste space
                     col_scores = [4.0] * col_count
@@ -2215,10 +2702,14 @@ class TypstPDFExporter:
                                 cell_lines.append(f"  {inner_expr},")
 
                     fill_line = "  fill: (_, y) => if y == 0 { luma(238) },\n" if has_header_row else ""
-                    breakable_arg = "breakable: false, " if row_count <= 10 else ""
+                    breakable_arg = "breakable: false, " if (row_count <= 10 and layout_mode != "preserve-slide") else ""
+                    tbl_font_pt = "8.2pt" if layout_mode == "preserve-slide" else "9pt"
+                    tbl_inset_pt = "3.5pt" if layout_mode == "preserve-slide" else "5pt"
+                    tbl_above_em = "0.5em" if layout_mode == "preserve-slide" else "1.35em"
+                    tbl_below_em = "0.55em" if layout_mode == "preserve-slide" else "1.2em"
                     body_parts.append(
-                        f'#block({breakable_arg}width: 100%, above: 1.35em, below: 1.2em)[#set par(first-line-indent: 0pt, justify: false)\n#show math.equation.where(block: true): set align(left)\n#text(font: ("Pyidaungsu", "{self.heading_font}", "Noto Sans Myanmar", "DejaVu Sans"), size: 9pt)[\n'
-                        f"#table(\n  columns: ({col_spec}),\n  align: left + horizon,\n  stroke: 0.5pt + luma(185),\n  inset: 5pt,\n"
+                        f'#block({breakable_arg}width: 100%, above: {tbl_above_em}, below: {tbl_below_em})[#set par(first-line-indent: 0pt, justify: false)\n#show math.equation.where(block: true): set align(left)\n#text(font: ("Pyidaungsu", "{self.heading_font}", "Noto Sans Myanmar", "DejaVu Sans"), size: {tbl_font_pt})[\n'
+                        f"#table(\n  columns: ({col_spec}),\n  align: left + horizon,\n  stroke: 0.5pt + luma(185),\n  inset: {tbl_inset_pt},\n"
                         + fill_line
                         + "\n".join(cell_lines)
                         + "\n)]]\n"
@@ -2429,6 +2920,11 @@ class TypstPDFExporter:
                 grid_cols = int(blk_fmt.get("card_grid_cols", 1) or 1)
                 use_grid = len(card_run) >= 2 and grid_cols in (2, 3)
 
+                card_head_sz = "10.2pt" if layout_mode == "preserve-slide" else "13.5pt"
+                card_body_sz = "8.4pt" if layout_mode == "preserve-slide" else "9.5pt"
+                card_inset_pt = "6.5pt" if layout_mode == "preserve-slide" else "10pt"
+                card_gutter_pt = "7pt" if layout_mode == "preserve-slide" else "10pt"
+
                 def _render_single_card(cb: ContentBlock, *, in_grid: bool = False) -> str:
                     ctxt, cfb = self._effective_text(cb)
                     if cfb:
@@ -2450,18 +2946,23 @@ class TypstPDFExporter:
                         ]
                         body_typ = "\n#linebreak()\n".join(p for p in rendered_body_lines if p)
                         inner_c = (
-                            f'#text(font: ("{self.heading_font}", "DejaVu Sans"), size: 13.5pt, weight: "bold", fill: rgb("#2d5be3"))[{head_typ}]'
-                            f"\n#v(3pt)\n"
-                            f"#text(size: 9.5pt)[{body_typ}]"
+                            f'#text(font: ("{self.heading_font}", "DejaVu Sans"), size: {card_head_sz}, weight: "bold", fill: rgb("#2d5be3"))[{head_typ}]'
+                            f"\n#v(2.5pt)\n"
+                            f"#text(size: {card_body_sz})[{body_typ}]"
                         )
                     else:
                         inner_c = _render_rich_text_typst(
                             ctxt, inline_math=c_imath, failed_math_keys=failed_math_keys, asset_stager=stager, verified_imath=c_v_imath, fallback_events=fallback_events, block_id=cb.block_id, source_page=cb.source_page
                         )
                     prefix = "" if in_grid else "#"
+                    spacing_arg = "" if in_grid else (
+                        ", above: 0.45em, below: 0.50em"
+                        if layout_mode == "preserve-slide"
+                        else ", above: 0.6em, below: 0.65em"
+                    )
                     return (
                         f'{prefix}block(width: 100%, height: auto, stroke: 0.6pt + rgb("#d8dee9"), '
-                        'fill: rgb("#fafbfd"), inset: 10pt, radius: 5pt, breakable: false)['
+                        f'fill: rgb("#fafbfd"), inset: {card_inset_pt}, radius: 4pt, breakable: false{spacing_arg})['
                         "#set par(first-line-indent: 0pt, justify: false)\n"
                         + inner_c
                         + "\n]"
@@ -2470,8 +2971,10 @@ class TypstPDFExporter:
                 rendered_cards = [_render_single_card(cb, in_grid=use_grid) for cb in card_run]
                 if use_grid:
                     cols_spec = ", ".join(["1fr"] * grid_cols)
+                    card_wrap_above = "0.4em" if layout_mode == "preserve-slide" else "0.8em"
+                    card_wrap_below = "0.45em" if layout_mode == "preserve-slide" else "0.9em"
                     body_parts.append(
-                        f"#block(width: 100%, above: 0.8em, below: 0.9em)[#grid(\n  columns: ({cols_spec}),\n  gutter: 10pt,\n"
+                        f"#block(width: 100%, above: {card_wrap_above}, below: {card_wrap_below})[#grid(\n  columns: ({cols_spec}),\n  gutter: {card_gutter_pt},\n"
                         + ",\n".join(f"  {rc}" for rc in rendered_cards)
                         + "\n)]\n"
                     )
@@ -2601,11 +3104,23 @@ class TypstPDFExporter:
         notes_mode: str = "appendix",
         fallback_events: list[dict[str, Any]] | None = None,
         override_decisions: list[dict[str, Any]] | None = None,
+        layout_mode: str | None = None,
     ) -> tuple[str, dict[str, int]]:
         """Generate complete standalone Typst source document from DocumentIR."""
         mode_norm = (notes_mode or "appendix").strip().lower()
         if mode_norm not in {"none", "appendix", "chapter-end"}:
             raise ValueError(f"Unsupported notes_mode: {notes_mode!r}")
+
+        eff_layout_mode = self._normalize_layout_mode(layout_mode)
+        slide_geom = self._detect_slide_geometry(ir)
+        is_slide_deck = bool(slide_geom.get("is_slide_deck", False))
+        if eff_layout_mode == "preserve-slide":
+            w_mm, h_mm, content_w_pt, content_h_pt = self._compute_slide_page_size_mm(slide_geom)
+            slide_size_mm: tuple[float, float] | None = (w_mm, h_mm)
+        else:
+            slide_size_mm = None
+            content_w_pt = _MAX_CONTENT_WIDTH_PT
+            content_h_pt = _A4_PRINTABLE_BODY_HEIGHT_PT
 
         all_blocks = sorted(ir.blocks, key=lambda b: b.order_index)
         blocks = [b for b in all_blocks if chapter_id is None or b.chapter_id == chapter_id]
@@ -2658,19 +3173,35 @@ class TypstPDFExporter:
                     heading_count += 1
                     raw_heading_count += 1
 
-        include_toc = heading_count >= 2
+        include_toc = (heading_count >= 2) and (eff_layout_mode != "preserve-slide")
         render_blocks = filtered_blocks if include_toc else blocks
         eff_heading_count = heading_count if include_toc else raw_heading_count
 
         preamble = self._build_preamble_typst(
             doc_title=doc_title,
             subtitle=subtitle or (self._derive_cover_subtitle(render_blocks) if chapter_id is None else None),
-            include_toc=(eff_heading_count >= 2),
+            include_toc=(eff_heading_count >= 2 and eff_layout_mode != "preserve-slide"),
+            layout_mode=eff_layout_mode,
+            slide_page_size_mm=slide_size_mm,
+        )
+        deferred_figures: list[dict[str, Any]] | None = [] if eff_layout_mode == "images-separate" else None
+        is_slide_cover_orphaned = (
+            eff_layout_mode == "a4-reflow"
+            and is_slide_deck
+            and any(b.block_type in ("figure", "image") and b.asset_path for b in render_blocks if (b.source_page or 1) == 1)
+            and sum(
+                len(re.sub(r"\s+", "", (b.translated_text or b.source_text or "")))
+                for b in render_blocks
+                if (b.source_page or 1) == 1
+                and b.block_type not in ("header", "footer", "figure", "image")
+                and not (b.formatting or {}).get("is_document_title")
+                and not (b.formatting or {}).get("is_document_subtitle")
+            ) < 30
         )
         body_typ, stats = self._render_blocks_typst(
             render_blocks,
             typ_dir,
-            skip_cover_blocks=True,
+            skip_cover_blocks=(eff_layout_mode != "preserve-slide" and not is_slide_cover_orphaned),
             failed_math_keys=failed_math_keys,
             doc_id=ir.doc_id,
             source_pdf_path=ir.source_path,
@@ -2678,8 +3209,17 @@ class TypstPDFExporter:
             source_sha256=ir.source_sha256,
             all_block_ids=[b.block_id for b in all_blocks],
             override_decisions=override_decisions,
+            layout_mode=eff_layout_mode,
+            is_slide_deck=is_slide_deck,
+            content_width_pt=content_w_pt,
+            content_height_pt=content_h_pt,
+            deferred_figures=deferred_figures,
         )
         stats["translation_notes_rendered"] = notes_cnt
+        if deferred_figures:
+            visuals_typ = self._render_visuals_appendix_typst(deferred_figures, heading_level=1)
+            if visuals_typ:
+                body_typ = body_typ + "\n#pagebreak(weak: true)\n\n" + visuals_typ
         if notes_typ:
             sep = "\n#pagebreak(weak: true)\n\n" if mode_norm == "appendix" else "\n#v(10pt)\n\n"
             body_typ = body_typ + sep + notes_typ
@@ -2727,11 +3267,13 @@ class TypstPDFExporter:
         translation_notes: list[Any] | None = None,
         notes_mode: str = "appendix",
         collision: str = "overwrite",
+        layout_mode: str | None = None,
     ) -> ExportResult:
         """Render Typst `.typ` source without compiling binary PDF and deliver atomically."""
         mode_norm = (notes_mode or "appendix").strip().lower()
         if mode_norm not in {"none", "appendix", "chapter-end"}:
             raise ValueError(f"Unsupported notes_mode: {notes_mode!r}")
+        eff_layout_mode = self._normalize_layout_mode(layout_mode)
 
         completeness = self._check_completeness(ir, chapter_id=chapter_id)
         if not completeness["is_complete"] and not allow_partial:
@@ -2756,6 +3298,7 @@ class TypstPDFExporter:
             notes_mode=mode_norm,
             fallback_events=fallback_events,
             override_decisions=override_decisions,
+            layout_mode=eff_layout_mode,
         )
         dst_resolved = Path(output_path).expanduser().resolve()
         existed_before = dst_resolved.exists()
@@ -2782,6 +3325,7 @@ class TypstPDFExporter:
             math_status_counts=self._status_counts(stats),
             override_decisions=override_decisions,
             delivery_action=action,
+            layout_mode=eff_layout_mode,
         )
 
     def export_pdf(
@@ -2796,11 +3340,22 @@ class TypstPDFExporter:
         translation_notes: list[Any] | None = None,
         notes_mode: str = "appendix",
         collision: str = "overwrite",
+        layout_mode: str | None = None,
     ) -> ExportResult:
         """Generate Typst source (Chapter or streaming Full-Book), compile, and deliver atomically."""
         mode_norm = (notes_mode or "appendix").strip().lower()
         if mode_norm not in {"none", "appendix", "chapter-end"}:
             raise ValueError(f"Unsupported notes_mode: {notes_mode!r}")
+        eff_layout_mode = self._normalize_layout_mode(layout_mode)
+        slide_geom = self._detect_slide_geometry(ir)
+        is_slide_deck = bool(slide_geom.get("is_slide_deck", False))
+        if eff_layout_mode == "preserve-slide":
+            w_mm, h_mm, content_w_pt, content_h_pt = self._compute_slide_page_size_mm(slide_geom)
+            slide_size_mm: tuple[float, float] | None = (w_mm, h_mm)
+        else:
+            slide_size_mm = None
+            content_w_pt = _MAX_CONTENT_WIDTH_PT
+            content_h_pt = _A4_PRINTABLE_BODY_HEIGHT_PT
 
         completeness = self._check_completeness(ir, chapter_id=chapter_id)
         if not completeness["is_complete"] and not allow_partial:
@@ -2831,6 +3386,7 @@ class TypstPDFExporter:
                 notes_mode=mode_norm,
                 fallback_events=ch_fallback_events,
                 override_decisions=ch_override_decisions,
+                layout_mode=eff_layout_mode,
             )
             typ_path.write_text(typ_source, encoding="utf-8")
 
@@ -2852,6 +3408,7 @@ class TypstPDFExporter:
                     notes_mode=mode_norm,
                     fallback_events=ch_fallback_events,
                     override_decisions=ch_override_decisions,
+                    layout_mode=eff_layout_mode,
                 )
                 typ_path.write_text(typ_source, encoding="utf-8")
                 self.compile_typst(typ_path=typ_path, pdf_path=temp_pdf_path, root_dir=temp_doc_dir)
@@ -2882,6 +3439,7 @@ class TypstPDFExporter:
                 math_status_counts=self._status_counts(stats),
                 override_decisions=ch_override_decisions,
                 delivery_action=("skipped" if (collision == "skip" and existed_before) else "written"),
+                layout_mode=eff_layout_mode,
             )
 
         # --- Full-Book Mode (streaming per-chapter Typst partials via #include) ---
@@ -2942,10 +3500,13 @@ class TypstPDFExporter:
             raw_block_ids = [b.block_id for b in raw_all_blocks]
             notes_rendered_total = 0
             rendered_note_ids: set[str] = set()
+            deferred_figures: list[dict[str, Any]] | None = [] if eff_layout_mode == "images-separate" else None
 
             def _is_body_heading(blk: ContentBlock) -> bool:
                 if blk.block_type != "heading":
                     return False
+                if eff_layout_mode == "preserve-slide":
+                    return True
                 fmt = blk.formatting or {}
                 return not fmt.get("is_document_title") and not fmt.get("is_document_subtitle")
 
@@ -2956,10 +3517,23 @@ class TypstPDFExporter:
                 ch_blocks = blocks_by_ch.get(ch.chapter_id, [])
                 if not ch_blocks:
                     continue
+                ch_slide_cover_orphaned = (
+                    eff_layout_mode == "a4-reflow"
+                    and is_slide_deck
+                    and any(b.block_type in ("figure", "image") and b.asset_path for b in ch_blocks if (b.source_page or 1) == 1)
+                    and sum(
+                        len(re.sub(r"\s+", "", (b.translated_text or b.source_text or "")))
+                        for b in ch_blocks
+                        if (b.source_page or 1) == 1
+                        and b.block_type not in ("header", "footer", "figure", "image")
+                        and not (b.formatting or {}).get("is_document_title")
+                        and not (b.formatting or {}).get("is_document_subtitle")
+                    ) < 30
+                )
                 partial_body, ch_stats = self._render_blocks_typst(
                     ch_blocks,
                     temp_doc_dir,
-                    skip_cover_blocks=True,
+                    skip_cover_blocks=(eff_layout_mode != "preserve-slide" and not ch_slide_cover_orphaned),
                     failed_math_keys=failed_math_keys,
                     doc_id=ir.doc_id,
                     source_pdf_path=ir.source_path,
@@ -2967,6 +3541,11 @@ class TypstPDFExporter:
                     source_sha256=ir.source_sha256,
                     all_block_ids=raw_block_ids,
                     override_decisions=override_decisions,
+                    layout_mode=eff_layout_mode,
+                    is_slide_deck=is_slide_deck,
+                    content_width_pt=content_w_pt,
+                    content_height_pt=content_h_pt,
+                    deferred_figures=deferred_figures,
                 )
                 for k in total_stats:
                     total_stats[k] += ch_stats.get(k, 0)
@@ -3018,7 +3597,9 @@ class TypstPDFExporter:
                     ch_preamble = self._build_preamble_typst(
                         doc_title=ch_title,
                         subtitle=ch_subtitle,
-                        include_toc=(ch_headings >= 2),
+                        include_toc=(ch_headings >= 2 and eff_layout_mode != "preserve-slide"),
+                        layout_mode=eff_layout_mode,
+                        slide_page_size_mm=slide_size_mm,
                     )
                     ch_standalone_typ.write_text(
                         ch_preamble + f'#include "{ch.chapter_id}.typ"\n',
@@ -3046,7 +3627,7 @@ class TypstPDFExporter:
                 orphan_body, orphan_stats = self._render_blocks_typst(
                     orphan_blocks,
                     temp_doc_dir,
-                    skip_cover_blocks=True,
+                    skip_cover_blocks=(eff_layout_mode != "preserve-slide"),
                     failed_math_keys=failed_math_keys,
                     doc_id=ir.doc_id,
                     source_pdf_path=ir.source_path,
@@ -3054,6 +3635,11 @@ class TypstPDFExporter:
                     source_sha256=ir.source_sha256,
                     all_block_ids=raw_block_ids,
                     override_decisions=override_decisions,
+                    layout_mode=eff_layout_mode,
+                    is_slide_deck=is_slide_deck,
+                    content_width_pt=content_w_pt,
+                    content_height_pt=content_h_pt,
+                    deferred_figures=deferred_figures,
                 )
                 for k in total_stats:
                     total_stats[k] += orphan_stats.get(k, 0)
@@ -3061,6 +3647,17 @@ class TypstPDFExporter:
                 orphan_path.write_text(orphan_body, encoding="utf-8")
                 partial_typ_paths.append(orphan_path)
                 include_lines.append('#include "chapters/ch_orphan.typ"')
+
+            if deferred_figures:
+                vis_typ = self._render_visuals_appendix_typst(deferred_figures, heading_level=1)
+                if vis_typ:
+                    vis_path = chapters_dir / "appendix_visuals.typ"
+                    vis_path.write_text(vis_typ, encoding="utf-8")
+                    partial_typ_paths.append(vis_path)
+                    if include_lines:
+                        include_lines.append("#pagebreak(weak: true)")
+                    include_lines.append('#include "chapters/appendix_visuals.typ"')
+                    total_headings += 1
 
             appendix_notes = (
                 active_notes
@@ -3095,7 +3692,9 @@ class TypstPDFExporter:
             book_preamble = self._build_preamble_typst(
                 doc_title=doc_title,
                 subtitle=doc_subtitle,
-                include_toc=(total_headings >= 2),
+                include_toc=(total_headings >= 2 and eff_layout_mode != "preserve-slide"),
+                layout_mode=eff_layout_mode,
+                slide_page_size_mm=slide_size_mm,
             )
             t_path = temp_doc_dir / f"{ir.doc_id}.typ"
             p_path = temp_doc_dir / f"{ir.doc_id}.pdf"
@@ -3140,4 +3739,5 @@ class TypstPDFExporter:
             math_status_counts=self._status_counts(total_stats),
             override_decisions=book_override_decisions,
             delivery_action=("skipped" if (collision == "skip" and existed_before) else "written"),
+            layout_mode=eff_layout_mode,
         )

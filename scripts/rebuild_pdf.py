@@ -74,6 +74,12 @@ def main(argv: list[str] | None = None) -> int:
         default="1.8em",
         help="Paragraph first-line tab indent for Typst prose (e.g. 1.8em, 0pt; default: 1.8em).",
     )
+    parser.add_argument(
+        "--layout-mode",
+        choices=("preserve-slide", "a4-reflow", "images-separate"),
+        default=None,
+        help="Layout mode for slide/PDF export: preserve-slide, a4-reflow (default), or images-separate.",
+    )
     parser.add_argument("--json", action="store_true", help="Output rebuild summary as JSON")
     args = parser.parse_args(argv)
 
@@ -141,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
                 emit_chapters=(args.emit_chapters and mode == "full-book"),
                 translation_notes=active_notes,
                 notes_mode=args.notes_mode,
+                layout_mode=args.layout_mode,
             )
         except IncompleteTranslationError as exc:
             err_payload = {
@@ -167,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         "doc_id": ir.doc_id,
         "mode": mode,
         "scope": scope,
+        "layout_mode": result.layout_mode,
         "output_pdf": str(result.output_pdf_path),
         "sha256": result.sha256,
         "blocks_rendered": result.blocks_rendered,
@@ -186,6 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"PDF Rebuild Complete ({mode}: {scope})")
         print("=" * 68)
         print(f"Document ID:       {ir.doc_id}")
+        print(f"Layout mode:       {result.layout_mode}")
         print(f"Output PDF:        {result.output_pdf_path}")
         print(f"SHA-256:           {result.sha256}")
         print(f"Blocks rendered:   {result.blocks_rendered}")

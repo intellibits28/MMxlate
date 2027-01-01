@@ -1132,6 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
                 translation_notes=active_notes,
                 notes_mode=args.notes_mode,
                 collision=effective_collision,
+                layout_mode=effective_layout_mode,
             )
             chapter_outputs = []
         else:
@@ -1146,6 +1147,7 @@ def main(argv: list[str] | None = None) -> int:
                 translation_notes=active_notes,
                 notes_mode=args.notes_mode,
                 collision=effective_collision,
+                layout_mode=effective_layout_mode,
             )
             chapter_outputs = export_res.chapter_pdfs
     except IncompleteTranslationError as exc:
@@ -1192,6 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
             "db_path": str(db_path),
             "output_path": str(export_res.output_pdf_path),
             "output_format": "typst",
+            "layout_mode": export_res.layout_mode,
             "output_sha256": export_res.sha256,
             "collision": effective_collision,
             "cache_action": effective_cache_action,
@@ -1292,6 +1295,7 @@ def main(argv: list[str] | None = None) -> int:
         "translation_notes_path": t_dict.get("translation_notes_path"),
         "output_path": str(export_res.output_pdf_path),
         "output_format": effective_output_format,
+        "layout_mode": getattr(export_res, "layout_mode", effective_layout_mode or "a4-reflow"),
         "collision": effective_collision,
         "delivery_action": export_res.delivery_action,
         "chapter_pdfs": chapter_outputs,
