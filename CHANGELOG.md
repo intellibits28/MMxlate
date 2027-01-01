@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Added & Changed
+
+- **Slide-Deck Detection, Ask-Back Gate & Visual Parity QA — Stage 1 (PR #6, `c4e4e91`):**
+  - Added read-only landscape slide-deck detection (`is_slide_deck` when `>= 70%` pages satisfy `w > h * 1.15`) and visual inventory metrics (`substantive_rasters`, `small_icons`, `vector_diagram_candidate_pages`, `hero_overlay_pages`) in `parsers/pdf.py`.
+  - Added `--layout-mode preserve-slide|a4-reflow|images-separate` ask-back gate (`exit 2`, suggests `preserve-slide`, never locked) in `engine/intake.py`, manifest/fingerprint tracking in `engine/cache_guard.py`, and CLI wiring across `scripts/{inspect_document,translate_book,translate_document}.py` while keeping non-slide portrait docs silently on `a4-reflow`.
+  - Added 5 source-aware visual parity checks in `qa/rendering.py` (`missing_source_raster_figures`, `dropped_source_icons`, `missing_source_vector_diagrams`, `image_text_page_separation`, `slide_orientation_mismatch`).
+- **Slide-Aware Typst Exporter Geometry — Stage 2 (PR #7, `ccecc6c`):**
+  - Updated `exporters/pdf_exporter.py` and wired `--layout-mode` through `scripts/rebuild_pdf.py` and `scripts/translate_book.py`: landscape Typst pages (`16:9` / `4:3`) with Burmese glyph-safe spacing and unclipped continuation flow (`preserve-slide`); `<= 38%` paired slide image height cap + keep-together + Slide 1 cover guard preventing orphan image pages (`a4-reflow`); inline `[ပုံ N]` markers + Visuals Appendix (`images-separate`); non-slide portrait PDFs unchanged.
+- **Slide Diagrams, Inline UI Icons & Hero Scrim Compositing — Stage 3 (PR #8, `ca9571e`):**
+  - Fixed `clip_groups` isolation (`Tr58`) and added diagram-vs-text-card classification, prose-tail trimming, and horizontal showcase-strip merging in `processors/images.py` (300-DPI vector crops for charts/UI mockups while preserving text cards as native Typst cards).
+  - Added translucent hero+scrim alpha compositing (`_composite_raster_stack`), `12–24pt` inline UI icon extraction (`extract_page_icons`), line-aligned card/block icon attachment in `parsers/pdf.py`, inline Typst `#grid` icon rendering + right-column vector diagram pairing in `exporters/pdf_exporter.py`, and inline icon accounting in `qa/rendering.py`.
+  - Deferred post-Stage 3 polish (`SLIDE-TIMELINE-DOTS`, `SLIDE-NONCARD-MULTILINE-ICONS`, `SLIDE-DIAGRAM-LABEL-PHASE2`) documented in [`docs/DEFERRED.md`](docs/DEFERRED.md).
+
+---
+
 ## [1.4.0] - 2026-12-31
 
 Initial GitHub Release (`v1.4.0`), consolidating the verified CLI pre-flight intent & tone gates, Stage 15/16 mathematical integrity guards, Sagar Core 4 Burmese craft profiles, and the isolated Hybrid Layout PoC.

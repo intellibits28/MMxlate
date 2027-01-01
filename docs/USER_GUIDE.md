@@ -9,7 +9,7 @@
 ### Option A: One-Command Orchestrator (`scripts/translate_book.py`)
 Runs **Pre-Flight Gate (`--dry-run` -> `--confirm-plan`) → Inspect → Extract → Translate → Rebuild → QA Validate**. On Android/Termux, the default output directory is `"/storage/emulated/0/Download/MMxlate translated documents"`.
 
-Gate exit codes: `0` = completed/skipped (`--collision skip`), `2` = missing/invalid/ambiguous slots or unconfirmed `--tone`, `4` = `--dry-run` / awaiting HITL confirmation (`--confirm-plan <plan_hash>`), `5` = `--confirm-plan` hash mismatch.
+Gate exit codes: `0` = completed/skipped (`--collision skip`), `2` = missing/invalid/ambiguous slots, unconfirmed `--tone`, or unconfirmed `--layout-mode` on landscape slide decks, `4` = `--dry-run` / awaiting HITL confirmation (`--confirm-plan <plan_hash>`), `5` = `--confirm-plan` hash mismatch.
 
 ```bash
 # 0. Read-only intake preview (no .mmxlate/manifest.json write)
@@ -70,7 +70,7 @@ python3 scripts/translate_document.py \
   --adapter openai --model gpt-4o-mini \
   --compact-prompt --json
 
-# 4. Rebuild PDF (or EPUB)
+# 4. Rebuild PDF (or EPUB; add --layout-mode preserve-slide|a4-reflow|images-separate for slide decks)
 python3 scripts/rebuild_pdf.py \
   --db "workspace/progress/<doc_id>.db" \
   --output "paper_mm.pdf" \
@@ -142,7 +142,13 @@ Available presets:
 - `general_article` — readable journalistic/essay tone
 - `fiction_narrative` — literary narrative style (pair with `--glossary config/glossary_fiction.json`)
 
-Add `--mixed-register` to keep prose accessible while keeping theorems, definitions, and math strictly formal. Use read-only `--intake` to inspect slot/tone suggestions without creating `.mmxlate/manifest.json`, or `--dry-run` + `--confirm-plan <plan_hash>` (`--yes` when all slots and `--tone` are explicit) to confirm and run.
+Add `--mixed-register` to keep prose accessible while keeping theorems, definitions, and math strictly formal. Use read-only `--intake` to inspect slot/tone/layout suggestions without creating `.mmxlate/manifest.json`, or `--dry-run` + `--confirm-plan <plan_hash>` (`--yes` when all slots, `--tone`, and any slide `--layout-mode` are explicit) to confirm and run.
+
+### Slide-Deck Layout Modes (`--layout-mode`)
+When a PDF is detected as a landscape slide deck (`>= 70%` pages with `w > h * 1.15`), pre-flight intake asks back with exit code `2` (suggesting `preserve-slide` without locking; non-slide portrait docs auto-resolve to `a4-reflow` silently):
+- `preserve-slide` *(suggested for slide decks)*: landscape Typst pages matching source aspect (`16:9` / `4:3`), compact typography, side-by-side visuals, inline UI icons, and unclipped continuation flow.
+- `a4-reflow`: portrait A4 with `<= 38%` paired image height cap + keep-together (preventing orphan image pages).
+- `images-separate`: portrait A4 prose with `[ပုံ N]` markers and a dedicated Visuals Appendix.
 
 ### Translation Notes (`--notes-mode`)
 - `appendix` *(default)*: appends verified non-dismissed Burmese Translation Notes (`extraction_uncertainty`, `possible_source_error`, `terminology_ambiguity`) at the end of the PDF.
@@ -180,7 +186,7 @@ MMxlate tracks translation state per block in `workspace/progress/<doc_id>.db`:
 1. **`completeness`**: Verifies `completed_blocks == total_blocks`, zero unprocessed OCR pages, zero Zawgyi sequences, zero leaked `[[IMATH_NNN]]`/`[[CODE_NNN]]` placeholders, and valid Translation Notes.
 2. **`terminology`**: Checks glossary adherence across chapters, flags language drift, and tracks `unresolved_terms`.
 3. **`structure`**: Checks numeric parity (Myanmar/ASCII digits), equation/unit/citation parity, table row/column consistency, heading hierarchy, and non-empty math text layers.
-4. **`rendering`**: Runs `qpdf --check`, inspects PDF fonts & outline/TOC consistency (`မာတိကာ` must not duplicate inside `#outline`), detects page overflow or element clipping, verifies source SHA-256 immutability, and renders PNG previews for visual check.
+4. **`rendering`**: Runs `qpdf --check`, inspects PDF fonts & outline/TOC consistency (`မာတိကာ` must not duplicate inside `#outline`), checks source-aware visual parity (`missing_source_raster_figures`, `dropped_source_icons`, `missing_source_vector_diagrams`, `image_text_page_separation`, `slide_orientation_mismatch`), detects page overflow or element clipping, verifies source SHA-256 immutability, and renders PNG previews for visual check.
 
 ---
 

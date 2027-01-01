@@ -1,6 +1,6 @@
 # MMxlate Developer & Agent Handoff
 
-Operational starting guide for developers and CLI coding agents working in `/data/data/com.termux/files/home/play-ground/xlate`.
+Operational starting guide for developers and CLI coding agents working in `/data/data/com.termux/files/home/play-ground/xlate` (`main @ ca9571e`, `2027-01-01`, Slide Layout Stages 1–3 merged via PRs #6–#8).
 
 ---
 
@@ -25,6 +25,15 @@ Operational starting guide for developers and CLI coding agents working in `/dat
    python3 scripts/rebuild_pdf.py --db "workspace/progress/<doc_id>.db" --output "/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf" --mode full-book --json
    python3 scripts/validate_output.py --db "workspace/progress/<doc_id>.db" --pdf "/storage/emulated/0/Download/MMxlate translated documents/<stem>_mm.pdf" --glossary config/glossary.json --json
    ```
+3. **Slide-Deck & Landscape PDFs (`--layout-mode`):**
+   When `parsers/pdf.py` detects `>= 70%` landscape pages (`w > h * 1.15`), pre-flight intake blocks with exit code `2` (`layout_mode_confirmation_required`; suggests `preserve-slide` without locking) until `--layout-mode` is passed:
+   - `preserve-slide` — landscape Typst matching source aspect ratio (`16:9` / `4:3`), compact spacing, side-by-side figure/chart grids, unclipped continuation pages.
+   - `a4-reflow` — A4 portrait with paired image height cap (`<= 38%` body height) + keep-together (no orphan image pages); non-slide default.
+   - `images-separate` — A4 portrait prose with `[ပုံ N]` markers + Visuals Appendix.
+   ```bash
+   python3 scripts/translate_book.py --input "<slides.pdf>" --tone default --layout-mode preserve-slide --dry-run --json
+   python3 scripts/rebuild_pdf.py --db "workspace/progress/<doc_id>.db" --output "<slides_mm.pdf>" --layout-mode preserve-slide --json
+   ```
 
 ---
 
@@ -35,8 +44,9 @@ Operational starting guide for developers and CLI coding agents working in `/dat
 | `STYLE.md`, `config/glossary.json` | Canonical style & glossary contracts | **DO NOT edit** heuristically; immutable during translation runs |
 | `config/style_profiles/` + `engine/style_profiles.py` | Adapted Sagar Core 4 Burmese craft (`<= 400` tokens) & tone overlays (`<= 200` tokens) | Maintain attribution + hard token caps + Western STEM digits (`OD-S1`–`OD-S3`) |
 | `engine/context_manager.py`, `engine/translator.py`, `engine/ir.py`, `engine/tone.py` | Chunking protection, prompt assembly, SQLite WAL state store, tone hashing | Preserve `compute_tone_config_hash` compatibility & `[[IMATH/MATH/CODE_NNN]]` spans |
-| `processors/mathematics.py`, `processors/signed_exponent_guard.py`, `processors/publisher_italic_guard.py`, `parsers/pdf.py` | Production PDF extraction + Stage 15 C5a + Stage 16 C1 guards | Fail-closed (`RASTER_FALLBACK`/`RECONSTRUCTION_FAILED` at 300 DPI) — never silently downgrade math |
-| `qa/` (`completeness.py`, `terminology.py`, `structure.py`) + `scripts/validate_output.py` | 4-module post-translation & rendered PDF QA | Glossary enforced **post-translation only**; never blind pre-replace source text |
+| `processors/mathematics.py`, `processors/signed_exponent_guard.py`, `processors/publisher_italic_guard.py`, `processors/images.py`, `parsers/pdf.py` | Production PDF extraction, Stage 15 C5a & Stage 16 C1 math guards, Stage 3 scrim compositing, vector diagram classification & `12–24pt` inline icon extraction | Fail-closed (`RASTER_FALLBACK`/`RECONSTRUCTION_FAILED` at 300 DPI) — never silently downgrade math; preserve diagram-vs-text-card boundaries |
+| `exporters/pdf_exporter.py` | Typst Myanmar exporter (`preserve-slide`, `a4-reflow`, `images-separate`) | Preserve non-slide A4 defaults, unclipped overflow, and `<= 38%` paired slide image height cap |
+| `qa/` (`completeness.py`, `terminology.py`, `structure.py`, `rendering.py`) + `scripts/validate_output.py` | 4-module post-translation & rendered PDF QA (including source-aware raster/icon/vector/orientation parity) | Glossary enforced **post-translation only**; never blind pre-replace source text |
 | `processors/math_extraction_poc/` & `tests/stage10_*`–`stage16_*` | Isolated math extraction PoC & stage suites | Isolated research PoC; keep separated unless explicitly integrating |
 | `processors/hybrid_layout_poc/` & `tests/hybrid_layout_poc/` | Accepted Hybrid Layout + Reflow PoC (`hybrid_layout_ir_v1.0`) | **Production integration NOT authorized yet** (see [DEFERRED.md](DEFERRED.md)) |
 | `workspace/progress/*.db*` | Live SQLite translation databases & WAL/SHM sidecars | **NEVER edit/overwrite live `.db` files** directly; copy to temp first if testing |
@@ -48,7 +58,7 @@ Operational starting guide for developers and CLI coding agents working in `/dat
 Run from repository root (`/data/data/com.termux/files/home/play-ground/xlate`):
 
 ```bash
-# 1. Production core + Stage 15/16 + Style Profiles regression suite
+# 1. Production core + Stage 15/16 + Style Profiles + Slide Layout Stages 1–3 regression suite
 python3 -m unittest \
   tests/test_cli_intent_slot_gate.py \
   tests/test_style_profiles.py \
@@ -57,7 +67,10 @@ python3 -m unittest \
   tests/test_stage15_c5a_production.py \
   tests/test_stage16_c1_production.py \
   tests/test_override_registry.py \
-  tests/test_math_fidelity_safeguards.py
+  tests/test_math_fidelity_safeguards.py \
+  tests/test_slide_layout_askback_and_visual_qa.py \
+  tests/test_slide_layout_stage2_exporter.py \
+  tests/test_slide_layout_stage3_diagrams_icons.py
 
 # 2. Hybrid Layout Preservation + Reflow PoC suite (isolated)
 python3 -m unittest tests/hybrid_layout_poc/test_hybrid_layout_poc.py
@@ -84,7 +97,14 @@ python3 -m unittest \
 
 ---
 
-## 5. Where to Read Next
+## 5. Unverified / Known Scope Gaps (Post-Stage 3)
+
+- **Full fresh `translate_book.py` E2E run on `PhoneSHM`:** Stage 3 verification validated fresh Stage 3 `PDFParser().extract()` + read-only carried-over translations + `rebuild_pdf.py` + `validate_output.py` (`0` errors, `0` warnings across all 21 PNG pages), rather than running a fresh full LLM/adapter translation pass via `translate_book.py`.
+- **Slide 10 vertical timeline dots & non-card multi-line icons:** Slide 10 decorative timeline spine/circle markers and multi-icon non-card multiline blocks remain plain prose rendering; see [DEFERRED.md](DEFERRED.md).
+
+---
+
+## 6. Where to Read Next
 
 - Current stage statuses & archive hashes: [STATUS.md](STATUS.md)
 - Owner decisions: [DECISIONS.md](DECISIONS.md)
