@@ -23,7 +23,13 @@ from parsers.base import (
     extract_references,
     make_doc_id,
 )
-from processors.images import ExtractedImage, extract_page_images, link_images_to_captions
+from processors.images import (
+    ExtractedIcon,
+    ExtractedImage,
+    extract_page_icons,
+    extract_page_images,
+    link_images_to_captions,
+)
 from processors.mathematics import (
     analyze_text_block_math,
     cell_has_complex_math,
@@ -2041,6 +2047,74 @@ def _line_stats(ln: dict[str, Any], default_sz: float) -> tuple[str, float, floa
     return raw, (w_sz / tot), (b_ch / tot), (i_ch / tot), (m_ch / tot)
 
 
+def _attach_icons_to_text_items(
+    icons: list[ExtractedIcon],
+    text_items: list[dict[str, Any]],
+) -> None:
+    """Attach extracted 12–24pt inline UI icons to aligned card lines or text items."""
+    for icon in icons:
+        ic = icon.bbox
+        icy = (ic[1] + ic[3]) / 2.0
+        pt_sz = round(max(icon.pt_width, icon.pt_height), 1)
+
+        # 1. Check card items whose bounding box encloses this icon and align to exact body line
+        attached_to_card = False
+        for item in text_items:
+            if not item.get("is_card"):
+                continue
+            cb = item.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+            if not (cb[0] - 4.0 <= ic[0] and ic[2] <= cb[2] + 4.0 and cb[1] - 4.0 <= ic[1] and ic[3] <= cb[3] + 4.0):
+                continue
+            line_bboxes = item.get("card_body_line_bboxes") or []
+            best_idx: int | None = None
+            best_dy = 9999.0
+            for l_idx, lb in enumerate(line_bboxes):
+                if ic[2] > lb[0] + 6.0 or (lb[0] - ic[2]) > 36.0:
+                    continue
+                lcy = (lb[1] + lb[3]) / 2.0
+                dy = abs(icy - lcy)
+                if dy <= 16.0 and dy < best_dy:
+                    best_dy = dy
+                    best_idx = l_idx
+            if best_idx is not None:
+                line_icons = item.setdefault("line_icons", [])
+                line_icons.append(
+                    {
+                        "line_index": best_idx,
+                        "asset_path": icon.asset_path,
+                        "pt_size": pt_sz,
+                    }
+                )
+                item.setdefault("leading_icon_assets", []).append(icon.asset_path)
+                attached_to_card = True
+                break
+        if attached_to_card:
+            continue
+
+        # 2. Match standalone text items positioned immediately to the right of the icon
+        best_item: dict[str, Any] | None = None
+        best_score = float("inf")
+        for item in text_items:
+            if item.get("kind") != "text" or item.get("is_card") or item.get("is_margin"):
+                continue
+            tb = item.get("bbox") or [0.0, 0.0, 0.0, 0.0]
+            if ic[2] > tb[0] + 6.0 or (tb[0] - ic[2]) > 36.0:
+                continue
+            if not (tb[1] - 8.0 <= icy <= tb[3] + 8.0):
+                continue
+            tcy = (tb[1] + tb[3]) / 2.0
+            score = abs(icy - tcy) + max(0.0, tb[0] - ic[2]) * 0.25
+            if score < best_score:
+                best_score = score
+                best_item = item
+
+        if best_item is not None:
+            if not best_item.get("leading_icon_asset"):
+                best_item["leading_icon_asset"] = icon.asset_path
+                best_item["leading_icon_pt"] = pt_sz
+            best_item.setdefault("leading_icon_assets", []).append(icon.asset_path)
+
+
 def _extract_visual_containers_and_dots(
     page_drawings: list[dict[str, Any]],
     pdict: dict[str, Any],
@@ -2201,6 +2275,7 @@ def _extract_visual_containers_and_dots(
             else:
                 row_entries.append((rt, lsz, lb))
 
+        body_line_bboxes: list[list[float]] = []
         if len(row_entries) == 1:
             title_line = row_entries[0][0]
             body_text = ""
@@ -2224,13 +2299,22 @@ def _extract_visual_containers_and_dots(
                 is_bullet_or_num = bool(_LIST_ITEM_RE.match(rt)) or bool(re.match(r"^\d{1,2}\b", rt))
                 if not body_chunks:
                     body_chunks.append(rt)
+                    body_line_bboxes.append(list(lb))
                 else:
                     v_gap = (lb[1] - prev_lb[3]) if prev_lb else 0.0
                     prev_short_sent = bool(re.search(r"[.!?]$", body_chunks[-1])) and prev_lb is not None and (prev_lb[2] - float(cbox[0])) < card_w * 0.85
                     if is_bullet_or_num or v_gap > max(prev_sz * 0.65, 10.0) or prev_short_sent:
                         body_chunks.append(rt)
+                        body_line_bboxes.append(list(lb))
                     else:
                         body_chunks[-1] = _join_hyphenated_wrap(body_chunks[-1], rt)
+                        cur_b = body_line_bboxes[-1]
+                        body_line_bboxes[-1] = [
+                            min(cur_b[0], lb[0]),
+                            min(cur_b[1], lb[1]),
+                            max(cur_b[2], lb[2]),
+                            max(cur_b[3], lb[3]),
+                        ]
                 prev_lb = lb
                 prev_sz = lsz
             body_text = "\n".join(re.sub(r"[ \t]{2,}", " ", c).strip() for c in body_chunks if c.strip())
@@ -2248,6 +2332,7 @@ def _extract_visual_containers_and_dots(
             "is_card": True,
             "card_title": title_line,
             "card_body": body_text,
+            "card_body_line_bboxes": body_line_bboxes,
             "is_top_margin": False,
             "is_bottom_margin": False,
             "is_margin": False,
@@ -3666,6 +3751,17 @@ class PDFParser(BaseParser):
                     is_two_col=pre_two_col,
                     gutter_x=pre_gutter_x,
                 )
+
+                # Extract & attach small inline UI icons (12-24pt, e.g. Slide 4 Quality Gates)
+                extracted_icons = extract_page_icons(
+                    doc=doc,
+                    page=page,
+                    page_num=page_num,
+                    assets_dir=assets_dir,
+                    exclude_bboxes=table_bboxes + code_box_rects + vector_crop_bboxes,
+                )
+                if extracted_icons:
+                    _attach_icons_to_text_items(extracted_icons, raw_text_items)
                 page_display_list: fitz.DisplayList | None = None
 
                 # Identify y-coordinate of the first TOC chapter heading on page 1 so pre-chapter
@@ -3757,6 +3853,17 @@ class PDFParser(BaseParser):
                     if elem["kind"] == "image":
                         img: ExtractedImage = elem["image"]
                         btype = "figure" if img.linked_caption_text else "image"
+                        img_fmt: dict[str, Any] = {
+                            "bbox": bbox,
+                            "width": img.width,
+                            "height": img.height,
+                            "aspect_ratio": img.aspect_ratio,
+                            "source_type": img.source_type,
+                            "linked_caption": img.linked_caption_text,
+                        }
+                        if img.composited_xrefs:
+                            img_fmt["composited_xrefs"] = list(img.composited_xrefs)
+                            img_fmt["has_scrim_overlay"] = True
                         blocks.append(
                             ContentBlock(
                                 block_id=block_id,
@@ -3768,14 +3875,7 @@ class PDFParser(BaseParser):
                                 source_text="",
                                 asset_path=img.asset_path,
                                 translated_text=None,
-                                formatting={
-                                    "bbox": bbox,
-                                    "width": img.width,
-                                    "height": img.height,
-                                    "aspect_ratio": img.aspect_ratio,
-                                    "source_type": img.source_type,
-                                    "linked_caption": img.linked_caption_text,
-                                },
+                                formatting=img_fmt,
                                 references=[],
                                 translation_status="skipped",
                                 validation_status="unchecked",
@@ -3844,6 +3944,14 @@ class PDFParser(BaseParser):
                         base_fmt["is_callout"] = True
                     if elem.get("is_code_box"):
                         base_fmt["is_code_box"] = True
+                    if elem.get("leading_icon_asset"):
+                        base_fmt["leading_icon_asset"] = elem["leading_icon_asset"]
+                    if elem.get("leading_icon_pt"):
+                        base_fmt["leading_icon_pt"] = elem["leading_icon_pt"]
+                    if elem.get("leading_icon_assets"):
+                        base_fmt["leading_icon_assets"] = list(elem["leading_icon_assets"])
+                    if elem.get("line_icons"):
+                        base_fmt["line_icons"] = list(elem["line_icons"])
 
                     # A. Running headers & footers
                     if elem["is_margin"]:

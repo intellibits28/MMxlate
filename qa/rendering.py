@@ -266,6 +266,14 @@ def _count_expected_assets(
                             continue
                         expected_images += 1
                         expected_inline_math_images += 1
+            if isinstance(formatting.get("line_icons"), list) and formatting.get("line_icons"):
+                expected_images += sum(
+                    1 for li in formatting["line_icons"] if isinstance(li, dict) and li.get("asset_path")
+                )
+            elif isinstance(formatting.get("leading_icon_assets"), list) and formatting.get("leading_icon_assets"):
+                expected_images += sum(1 for ap in formatting["leading_icon_assets"] if ap)
+            elif formatting.get("leading_icon_asset"):
+                expected_images += 1
 
         if (
             btype == "heading"
@@ -500,6 +508,21 @@ def check_rendering(
         for b in _scoped_doc_blocks
         if getattr(b, "block_type", "") in ("image", "figure") and getattr(b, "asset_path", None)
     )
+    expected_inline_icons = 0
+    for b in _scoped_doc_blocks:
+        if getattr(b, "translation_status", "") == "skipped":
+            continue
+        bfmt = getattr(b, "formatting", None)
+        if not isinstance(bfmt, dict):
+            continue
+        if isinstance(bfmt.get("line_icons"), list) and bfmt.get("line_icons"):
+            expected_inline_icons += sum(
+                1 for li in bfmt["line_icons"] if isinstance(li, dict) and li.get("asset_path")
+            )
+        elif isinstance(bfmt.get("leading_icon_assets"), list) and bfmt.get("leading_icon_assets"):
+            expected_inline_icons += sum(1 for ap in bfmt["leading_icon_assets"] if ap)
+        elif bfmt.get("leading_icon_asset"):
+            expected_inline_icons += 1
     expected_eq_images = sum(
         1
         for b in _scoped_doc_blocks
@@ -1024,9 +1047,10 @@ def check_rendering(
         )
 
     # Reject cropped equation raster strips on digital PDFs where native math is expected
+    expected_non_eq_rasters = expected_figure_images + expected_inline_icons
     if is_digital_pdf and expected_eq_images == 0 and expected_inline_math_images == 0:
-        if output_image_placements > expected_figure_images or (
-            expected_figure_images == 0 and raster_eq_strip_pages
+        if output_image_placements > expected_non_eq_rasters or (
+            expected_non_eq_rasters == 0 and raster_eq_strip_pages
         ):
             issues.append(
                 RenderingIssue(
@@ -1034,12 +1058,13 @@ def check_rendering(
                     code="unexpected_equation_raster_images",
                     message=(
                         f"Digital PDF with zero expected equation crops contains {output_image_placements} "
-                        f"raster image placement(s) vs {expected_figure_images} expected figure(s) "
+                        f"raster image placement(s) vs {expected_non_eq_rasters} expected figure/icon(s) "
                         f"(equation strip pages: {raster_eq_strip_pages[:10]})."
                     ),
                     details={
                         "output_image_placements": output_image_placements,
                         "expected_figure_images": expected_figure_images,
+                        "expected_inline_icons": expected_inline_icons,
                         "raster_eq_strip_pages": raster_eq_strip_pages,
                     },
                 )
@@ -1147,8 +1172,15 @@ def check_rendering(
                         extracted_raster_images += 1
                     if sp is not None:
                         slide_img_pages.add(int(sp))
-                if isinstance(fmt, dict) and fmt.get("leading_icon_asset"):
-                    extracted_icons += 1
+                if isinstance(fmt, dict):
+                    if isinstance(fmt.get("line_icons"), list) and fmt.get("line_icons"):
+                        extracted_icons += sum(
+                            1 for li in fmt["line_icons"] if isinstance(li, dict) and li.get("asset_path")
+                        )
+                    elif isinstance(fmt.get("leading_icon_assets"), list) and fmt.get("leading_icon_assets"):
+                        extracted_icons += sum(1 for ap in fmt["leading_icon_assets"] if ap)
+                    elif fmt.get("leading_icon_asset"):
+                        extracted_icons += 1
                 if btype in ("heading", "paragraph", "list") and sp is not None:
                     txt = (getattr(blk, "translated_text", None) or getattr(blk, "source_text", None) or "").strip()
                     if len(re.sub(r"\s+", "", txt)) >= 20:
@@ -1156,7 +1188,7 @@ def check_rendering(
 
             figure_image_placements = max(
                 0,
-                output_image_placements - expected_eq_images - expected_inline_math_images,
+                output_image_placements - expected_eq_images - expected_inline_math_images - extracted_icons,
             )
 
             # 1. Missing substantive source raster figures -> error
