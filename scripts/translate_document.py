@@ -237,6 +237,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Explicit cache action when an existing progress DB is present (`continue` on exact match only, `archive-and-fresh`, or `reset`).",
     )
     parser.add_argument(
+        "--layout-mode",
+        choices=("preserve-slide", "a4-reflow", "images-separate"),
+        default=None,
+        help="Slide/landscape layout mode (`preserve-slide`, `a4-reflow`, `images-separate`).",
+    )
+    parser.add_argument(
         "--yes",
         action="store_true",
         help="Auto-confirm intake defaults cleanly for non-interactive execution.",
@@ -327,6 +333,7 @@ def main(argv: list[str] | None = None) -> int:
             scope=args.scope,
             collision=args.collision,
             cache_action=args.cache_action,
+            layout_mode=args.layout_mode,
             glossary_path=args.glossary,
             override_glossary_path=args.override_glossary,
             db_path=args.db,
@@ -467,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
             glossary_hash=summary.glossary_sha256 or None,
             tone_profile=summary.tone_profile,
             blocks=fin_ir.blocks,
+            layout_mode=((plan.get("slots") or {}).get("layout_mode") or {}).get("value"),
         )
         save_manifest_run(
             m_path,

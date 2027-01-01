@@ -184,6 +184,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Explicit action when an existing progress DB is present (`continue` on exact match only, `archive-and-fresh`, or `reset`).",
     )
     parser.add_argument(
+        "--layout-mode",
+        choices=("preserve-slide", "a4-reflow", "images-separate"),
+        default=None,
+        help="Slide/landscape layout mode (`preserve-slide`, `a4-reflow`, or `images-separate`). Required interactively when a slide deck is detected.",
+    )
+    parser.add_argument(
         "--glossary",
         type=str,
         default=str(REPO_ROOT / "config" / "glossary.json"),
@@ -273,6 +279,7 @@ def main(argv: list[str] | None = None) -> int:
             pages=args.pages,
             collision=args.collision,
             cache_action=args.cache_action,
+            layout_mode=args.layout_mode,
             glossary_path=args.glossary,
             override_glossary_path=args.override_glossary,
             workspace_dir=args.workspace,

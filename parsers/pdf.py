@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pymupdf as fitz  # PyMuPDF
 
@@ -40,6 +40,342 @@ from processors.mathematics import (
 from processors.ocr_guardrail import has_usable_text_layer, should_ocr_page
 
 PDF_PARSER_VERSION = "1.3.0"
+
+
+def _classify_aspect_ratio_label(width_pt: float, height_pt: float) -> str:
+    """Return canonical aspect-ratio label such as '16:9', '4:3', or 'W:1'."""
+    if width_pt <= 0 or height_pt <= 0:
+        return "unknown"
+    ratio = width_pt / height_pt
+    if 1.70 <= ratio <= 1.85:
+        return "16:9"
+    if 1.55 <= ratio <= 1.66:
+        return "16:10"
+    if 1.45 <= ratio <= 1.54:
+        return "3:2"
+    if 1.28 <= ratio <= 1.38:
+        return "4:3"
+    return f"{ratio:.2f}:1"
+
+
+def _rect_iou(a: list[float], b: list[float]) -> float:
+    x0 = max(a[0], b[0])
+    y0 = max(a[1], b[1])
+    x1 = min(a[2], b[2])
+    y1 = min(a[3], b[3])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    inter = (x1 - x0) * (y1 - y0)
+    area_a = max(1e-6, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
+def inspect_pdf_page_visuals(
+    page: fitz.Page,
+    *,
+    nonspace_chars: int | None = None,
+) -> dict[str, Any]:
+    """Read-only per-page geometry, raster/icon classification, and vector diagram inventory."""
+    rect = page.rect
+    pw = max(1.0, float(rect.width))
+    ph = max(1.0, float(rect.height))
+    page_area = pw * ph
+    aspect_ratio = round(pw / ph, 4)
+    is_landscape = pw > ph * 1.15
+    orientation = "landscape" if is_landscape else "portrait"
+
+    if nonspace_chars is None:
+        text = page.get_text("text") or ""
+        nonspace_chars = len(re.sub(r"\s+", "", text))
+
+    try:
+        img_infos = page.get_image_info(xrefs=True) or []
+    except Exception:
+        img_infos = []
+
+    raw_rasters: list[dict[str, Any]] = []
+    for info in img_infos:
+        bb = info.get("bbox")
+        if not bb or len(bb) != 4:
+            continue
+        clipped = [
+            max(float(rect.x0), float(bb[0])),
+            max(float(rect.y0), float(bb[1])),
+            min(float(rect.x1), float(bb[2])),
+            min(float(rect.y1), float(bb[3])),
+        ]
+        pt_w = max(0.0, clipped[2] - clipped[0])
+        pt_h = max(0.0, clipped[3] - clipped[1])
+        if pt_w < 12.0 or pt_h < 12.0:
+            continue
+        aspect = pt_w / max(1e-6, pt_h)
+        if (aspect > 18.0 and pt_h < 22.0) or (aspect < (1.0 / 18.0) and pt_w < 22.0):
+            continue
+        area_ratio = (pt_w * pt_h) / page_area
+        if area_ratio > 0.92 and nonspace_chars > 250:
+            continue
+        raw_rasters.append(
+            {
+                "bbox": clipped,
+                "pt_w": pt_w,
+                "pt_h": pt_h,
+                "px_w": int(info.get("width", 0) or 0),
+                "px_h": int(info.get("height", 0) or 0),
+                "area_ratio": area_ratio,
+                "xref": int(info.get("xref", 0) or 0),
+            }
+        )
+
+    # Deduplicate overlapping scrim/background stacks (IoU >= 0.90) on the same page
+    unique_rasters: list[dict[str, Any]] = []
+    overlay_scrim_count = 0
+    for item in raw_rasters:
+        matched_idx = None
+        for idx, existing in enumerate(unique_rasters):
+            if _rect_iou(item["bbox"], existing["bbox"]) >= 0.90:
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            overlay_scrim_count += 1
+        else:
+            unique_rasters.append(item)
+
+    substantive_rasters = 0
+    small_icons = 0
+    raster_area = 0.0
+    for item in unique_rasters:
+        pt_w, pt_h = item["pt_w"], item["pt_h"]
+        px_w, px_h = item["px_w"], item["px_h"]
+        if (
+            pt_w >= 24.0
+            and pt_h >= 24.0
+            and (px_w == 0 or px_w >= 40)
+            and (px_h == 0 or px_h >= 40)
+        ):
+            substantive_rasters += 1
+            raster_area += pt_w * pt_h
+        elif (
+            pt_w >= 12.0
+            and pt_h >= 12.0
+            and (pt_w < 24.0 or pt_h < 24.0)
+            and (px_w == 0 or px_w >= 32)
+            and (px_h == 0 or px_h >= 32)
+        ):
+            small_icons += 1
+
+    hero_overlay_stack = bool(
+        overlay_scrim_count > 0
+        and any(it["area_ratio"] >= 0.80 for it in unique_rasters)
+    )
+
+    # Vector diagram candidate inspection (read-only)
+    try:
+        drawings = page.get_drawings() or []
+    except Exception:
+        drawings = []
+
+    non_bg: list[dict[str, Any]] = []
+    containers: list[dict[str, Any]] = []
+    for d in drawings:
+        r = d.get("rect")
+        if r is None:
+            continue
+        x0 = max(float(rect.x0), float(r.x0))
+        y0 = max(float(rect.y0), float(r.y0))
+        x1 = min(float(rect.x1), float(r.x1))
+        y1 = min(float(rect.y1), float(r.y1))
+        dw = max(0.0, x1 - x0)
+        dh = max(0.0, y1 - y0)
+        if dw <= 0.2 and dh <= 0.2:
+            continue
+        if (dw * dh) / page_area > 0.85 or (dw > pw * 0.92 and dh > ph * 0.85):
+            continue
+        if dh < 2.0 and dw > pw * 0.45 and (y0 < ph * 0.14 or y1 > ph * 0.86 or dw > pw * 0.65):
+            continue
+        if dw < 2.0 and dh > ph * 0.35 and (x0 < pw * 0.12 or x1 > pw * 0.88):
+            continue
+        items = d.get("items") or []
+        dtype = str(d.get("type") or "")
+        entry = {
+            "bbox": [x0, y0, x1, y1],
+            "w": dw,
+            "h": dh,
+            "items": items,
+            "type": dtype,
+            "fill": d.get("fill"),
+            "color": d.get("color"),
+        }
+        non_bg.append(entry)
+        # Candidate card / panel container rect
+        if dw >= 100.0 and dh >= 80.0 and (d.get("fill") is not None or d.get("color") is not None):
+            containers.append(entry)
+
+    diagram_regions = 0
+    for c_idx, cont in enumerate(containers):
+        cb = cont["bbox"]
+        cw, ch = cont["w"], cont["h"]
+        # Skip outer container if a tighter inner container completely lives inside it? Keep parent if it owns chart primitives
+        plot_strokes = 0
+        dots_or_rings = 0
+        bars_or_subboxes = 0
+        non_edge_internals = 0
+        for d in non_bg:
+            if d is cont:
+                continue
+            db = d["bbox"]
+            dw, dh = d["w"], d["h"]
+            # Skip same-sized overlapping border frames
+            if _rect_iou(cb, db) >= 0.85:
+                continue
+            cx = (db[0] + db[2]) / 2.0
+            cy = (db[1] + db[3]) / 2.0
+            inside = (cb[0] - 2.0 <= cx <= cb[2] + 2.0) and (cb[1] - 2.0 <= cy <= cb[3] + 2.0)
+            if not inside:
+                continue
+            # Ignore single thin accent top/left stripes <= 8pt along container edge
+            is_edge_stripe = (
+                (dh <= 8.0 and dw >= cw * 0.70 and (db[1] - cb[1] <= 8.0 or cb[3] - db[3] <= 8.0))
+                or (dw <= 8.0 and dh >= ch * 0.70 and (db[0] - cb[0] <= 8.0 or cb[2] - db[2] <= 8.0))
+            )
+            if is_edge_stripe:
+                continue
+            non_edge_internals += 1
+            items = d["items"]
+            dtype = d["type"]
+            if dtype in ("s", "fs") and ((len(items) >= 2 and (dw >= 18.0 or dh >= 18.0)) or (dw >= 18.0 and dh >= 18.0)):
+                plot_strokes += 1
+            elif 4.0 <= dw <= 65.0 and 4.0 <= dh <= 65.0 and len(items) >= 8:
+                dots_or_rings += 1
+            elif dw >= 12.0 and dh >= 6.0:
+                bars_or_subboxes += 1
+        if (
+            plot_strokes >= 1
+            or dots_or_rings >= 2
+            or bars_or_subboxes >= 3
+            or (bars_or_subboxes >= 1 and non_edge_internals >= 3)
+        ):
+            diagram_regions += 1
+
+    # Fallback: unboxed vector plots (>= 8 non-table/non-timeline primitives inside one cluster)
+    if diagram_regions == 0 and len(non_bg) >= 8:
+        non_axis_paths = 0
+        unboxed_dots = 0
+        for d in non_bg:
+            dw, dh = d["w"], d["h"]
+            if 4.0 <= dw <= 65.0 and 4.0 <= dh <= 65.0 and len(d["items"]) >= 8:
+                unboxed_dots += 1
+            elif d["type"] in ("s", "fs"):
+                has_non_ortho = any(
+                    isinstance(it, (list, tuple))
+                    and it
+                    and (
+                        str(it[0]) == "c"
+                        or (
+                            str(it[0]) == "l"
+                            and len(it) >= 3
+                            and abs(float(it[1].x) - float(it[2].x)) > 1.5
+                            and abs(float(it[1].y) - float(it[2].y)) > 1.5
+                        )
+                    )
+                    for it in d["items"]
+                )
+                if has_non_ortho or len(d["items"]) >= 3:
+                    non_axis_paths += 1
+        if unboxed_dots >= 4 or non_axis_paths >= 2:
+            diagram_regions = 1
+
+    return {
+        "width_pt": round(pw, 1),
+        "height_pt": round(ph, 1),
+        "aspect_ratio": aspect_ratio,
+        "aspect_ratio_label": _classify_aspect_ratio_label(pw, ph),
+        "is_landscape": is_landscape,
+        "orientation": orientation,
+        "raw_image_refs": len(img_infos),
+        "placed_unique_rasters": len(unique_rasters),
+        "substantive_rasters": substantive_rasters,
+        "small_icons": small_icons,
+        "overlay_scrim_count": overlay_scrim_count,
+        "hero_overlay_stack": hero_overlay_stack,
+        "image_area_ratio": round(min(1.0, raster_area / page_area), 3),
+        "non_bg_drawings": len(non_bg),
+        "vector_diagram_regions": diagram_regions,
+        "has_vector_diagram_candidate": diagram_regions > 0,
+    }
+
+
+def inspect_pdf_visual_inventory(
+    source: str | Path | fitz.Document,
+    *,
+    pages: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Build a document-level read-only slide & visual inventory across selected PDF pages."""
+    opened_doc: fitz.Document | None = None
+    doc: fitz.Document
+    if isinstance(source, (str, Path)):
+        src_p = Path(source).expanduser().resolve()
+        opened_doc = fitz.open(str(src_p))
+        doc = opened_doc
+    else:
+        doc = source
+
+    try:
+        total_pages = doc.page_count
+        target_pages = (
+            [p for p in pages if 1 <= int(p) <= total_pages]
+            if pages is not None
+            else list(range(1, total_pages + 1))
+        )
+        per_page: dict[int, dict[str, Any]] = {}
+        landscape_pages = 0
+        portrait_pages = 0
+        size_counter: Counter[tuple[float, float]] = Counter()
+        ratio_label_counter: Counter[str] = Counter()
+        substantive_rasters = 0
+        small_icons = 0
+        vector_diagram_candidate_pages: list[int] = []
+        hero_overlay_pages: list[int] = []
+
+        for pg_num in target_pages:
+            vis = inspect_pdf_page_visuals(doc[pg_num - 1])
+            per_page[pg_num] = vis
+            if vis["is_landscape"]:
+                landscape_pages += 1
+            else:
+                portrait_pages += 1
+            size_counter[(vis["width_pt"], vis["height_pt"])] += 1
+            ratio_label_counter[vis["aspect_ratio_label"]] += 1
+            substantive_rasters += int(vis["substantive_rasters"])
+            small_icons += int(vis["small_icons"])
+            if vis["has_vector_diagram_candidate"]:
+                vector_diagram_candidate_pages.append(pg_num)
+            if vis["hero_overlay_stack"]:
+                hero_overlay_pages.append(pg_num)
+
+        cnt = len(target_pages)
+        landscape_ratio = round(landscape_pages / max(1, cnt), 4) if cnt else 0.0
+        is_slide_deck = bool(cnt >= 1 and landscape_ratio >= 0.70)
+        dom_size = list(size_counter.most_common(1)[0][0]) if size_counter else [0.0, 0.0]
+        dom_ratio_label = ratio_label_counter.most_common(1)[0][0] if ratio_label_counter else "unknown"
+
+        return {
+            "page_count": cnt,
+            "landscape_pages": landscape_pages,
+            "portrait_pages": portrait_pages,
+            "landscape_ratio": landscape_ratio,
+            "is_slide_deck": is_slide_deck,
+            "dominant_size_pt": dom_size,
+            "dominant_aspect_ratio": dom_ratio_label,
+            "substantive_rasters": substantive_rasters,
+            "small_icons": small_icons,
+            "vector_diagram_candidate_pages": vector_diagram_candidate_pages,
+            "hero_overlay_pages": hero_overlay_pages,
+            "per_page": per_page,
+        }
+    finally:
+        if opened_doc is not None:
+            opened_doc.close()
 
 
 _MONOSPACE_FONT_RE = re.compile(
@@ -2498,6 +2834,7 @@ class PDFParser(BaseParser):
                 nonspace_chars = len(re.sub(r"\s+", "", text))
                 words = len(text.split())
                 garbled_ratio = _garbled_char_ratio(text)
+                vis = inspect_pdf_page_visuals(page, nonspace_chars=nonspace_chars)
 
                 page_area = max(1.0, float(page.rect.width * page.rect.height))
                 try:
@@ -2550,8 +2887,35 @@ class PDFParser(BaseParser):
                         "classification": p_class,
                         "ocr_needed": ocr_needed,
                         "ocr_reason": ocr_reason,
+                        "width_pt": vis["width_pt"],
+                        "height_pt": vis["height_pt"],
+                        "aspect_ratio": vis["aspect_ratio"],
+                        "aspect_ratio_label": vis["aspect_ratio_label"],
+                        "orientation": vis["orientation"],
+                        "is_landscape": vis["is_landscape"],
+                        "substantive_rasters": vis["substantive_rasters"],
+                        "small_icons": vis["small_icons"],
+                        "has_vector_diagram_candidate": vis["has_vector_diagram_candidate"],
+                        "vector_diagram_regions": vis["vector_diagram_regions"],
+                        "hero_overlay_stack": vis["hero_overlay_stack"],
                     }
                 )
+
+            inv = inspect_pdf_visual_inventory(doc)
+            slide_detection: dict[str, Any] = {
+                "is_slide_deck": inv["is_slide_deck"],
+                "landscape_pages": inv["landscape_pages"],
+                "portrait_pages": inv["portrait_pages"],
+                "landscape_ratio": inv["landscape_ratio"],
+                "dominant_size_pt": inv["dominant_size_pt"],
+                "dominant_aspect_ratio": inv["dominant_aspect_ratio"],
+                "visual_inventory": {
+                    "substantive_rasters": inv["substantive_rasters"],
+                    "small_icons": inv["small_icons"],
+                    "vector_diagram_candidate_pages": inv["vector_diagram_candidate_pages"],
+                    "hero_overlay_pages": inv["hero_overlay_pages"],
+                },
+            }
 
             warnings: list[str] = []
             if scanned_pages > 0 and digital_pages == 0 and mixed_pages == 0:
@@ -2587,7 +2951,10 @@ class PDFParser(BaseParser):
                 ocr_dependent_pages=ocr_pages,
                 page_stats=page_stats,
                 warnings=warnings,
-                metadata={"ocr_page_reasons": ocr_page_reasons},
+                metadata={
+                    "ocr_page_reasons": ocr_page_reasons,
+                    "slide_detection": slide_detection,
+                },
             )
         finally:
             doc.close()
@@ -4142,6 +4509,7 @@ class PDFParser(BaseParser):
                 "assets_dir": str(assets_dir),
                 "has_toc": report.has_toc,
                 "chapter_detection": chapter_detection_meta,
+                "slide_detection": dict((report.metadata or {}).get("slide_detection") or {}),
                 "warnings": report.warnings,
             }
 

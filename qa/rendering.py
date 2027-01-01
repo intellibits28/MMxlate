@@ -45,7 +45,7 @@ _RAW_FILENAME_LIKE_RE = re.compile(
 
 @dataclass
 class RenderingIssue:
-    severity: str  # "error" | "warning"
+    severity: str  # "error" | "warning" | "info"
     code: str
     message: str
     page: int | None = None
@@ -92,6 +92,8 @@ class RenderingReport:
     qa_page_images: list[str]
     errors: list[dict[str, Any]]
     warnings: list[dict[str, Any]]
+    infos: list[dict[str, Any]] = field(default_factory=list)
+    source_visual_parity: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -481,6 +483,8 @@ def check_rendering(
     tofu_pages: list[int] = []
     raster_eq_strip_pages: list[int] = []
     selectable_math_text_present = False
+    output_page_metrics: list[dict[str, Any]] = []
+    source_visual_parity: dict[str, Any] = {}
     _scoped_doc_blocks = [
         b
         for b in (getattr(doc, "blocks", None) or [])
@@ -587,6 +591,26 @@ def check_rendering(
                     for img in images:
                         if img:
                             unique_image_xrefs.add(int(img[0]))
+
+                    body_clip = fitz.Rect(
+                        float(rect.x0),
+                        float(rect.y0) + float(rect.height) * 0.075,
+                        float(rect.x1),
+                        float(rect.y1) - float(rect.height) * 0.075,
+                    )
+                    body_text = page.get_text("text", clip=body_clip) or ""
+                    body_nonspace = len(re.sub(r"\s+", "", body_text))
+                    output_page_metrics.append(
+                        {
+                            "page": page_num,
+                            "width_pt": round(float(rect.width), 1),
+                            "height_pt": round(float(rect.height), 1),
+                            "is_landscape": bool(float(rect.width) > float(rect.height) * 1.15),
+                            "image_count": len(images),
+                            "body_nonspace_chars": body_nonspace,
+                            "body_text": body_text,
+                        }
+                    )
 
                     for f_tuple in page.get_fonts(full=True) or []:
                         if len(f_tuple) >= 4 and f_tuple[3]:
@@ -1073,8 +1097,206 @@ def check_rendering(
             )
         )
 
+    # Check source-aware visual parity against source PDF (Stage 1)
+    src_path_raw = getattr(doc, "source_path", None) if doc is not None else None
+    src_pdf_path = Path(str(src_path_raw)).expanduser() if src_path_raw else None
+    if (
+        fitz is not None
+        and src_pdf_path is not None
+        and src_pdf_path.exists()
+        and src_pdf_path.is_file()
+        and src_pdf_path.suffix.lower() == ".pdf"
+        and getattr(doc, "source_format", "") == "pdf"
+    ):
+        try:
+            from parsers.pdf import inspect_pdf_visual_inventory
+
+            scoped_pages: list[int] | None = None
+            if chapter_id is not None:
+                pgs_from_blks = sorted(
+                    {
+                        int(getattr(b, "source_page"))
+                        for b in _scoped_doc_blocks
+                        if getattr(b, "source_page", None) is not None
+                    }
+                )
+                if pgs_from_blks:
+                    scoped_pages = pgs_from_blks
+            inv = inspect_pdf_visual_inventory(src_pdf_path, pages=scoped_pages)
+            src_rasters = int(inv.get("substantive_rasters") or 0)
+            src_icons = int(inv.get("small_icons") or 0)
+            src_vec_pages = list(inv.get("vector_diagram_candidate_pages") or [])
+            src_is_slide_deck = bool(inv.get("is_slide_deck", False))
+
+            extracted_raster_images = 0
+            extracted_vector_crops = 0
+            extracted_icons = 0
+            slide_img_pages: set[int] = set()
+            slide_text_pages: set[int] = set()
+
+            for blk in _scoped_doc_blocks:
+                btype = getattr(blk, "block_type", "")
+                fmt = getattr(blk, "formatting", None) or {}
+                sp = getattr(blk, "source_page", None)
+                ap = getattr(blk, "asset_path", None)
+                if btype in ("image", "figure") and ap:
+                    stype = str(fmt.get("source_type") or "")
+                    if stype == "vector_crop" or "vec_p" in str(ap):
+                        extracted_vector_crops += 1
+                    else:
+                        extracted_raster_images += 1
+                    if sp is not None:
+                        slide_img_pages.add(int(sp))
+                if isinstance(fmt, dict) and fmt.get("leading_icon_asset"):
+                    extracted_icons += 1
+                if btype in ("heading", "paragraph", "list") and sp is not None:
+                    txt = (getattr(blk, "translated_text", None) or getattr(blk, "source_text", None) or "").strip()
+                    if len(re.sub(r"\s+", "", txt)) >= 20:
+                        slide_text_pages.add(int(sp))
+
+            figure_image_placements = max(
+                0,
+                output_image_placements - expected_eq_images - expected_inline_math_images,
+            )
+
+            # 1. Missing substantive source raster figures -> error
+            if src_rasters > 0 and (
+                figure_image_placements < src_rasters
+                or extracted_raster_images < src_rasters
+            ):
+                issues.append(
+                    RenderingIssue(
+                        severity="error",
+                        code="missing_source_raster_figures",
+                        message=(
+                            f"Source PDF has {src_rasters} substantive raster figure(s), "
+                            f"but IR extracted {extracted_raster_images} and output PDF placed {figure_image_placements}."
+                        ),
+                        details={
+                            "source_substantive_rasters": src_rasters,
+                            "extracted_raster_images": extracted_raster_images,
+                            "output_figure_image_placements": figure_image_placements,
+                        },
+                    )
+                )
+
+            # 2. Dropped small UI icons -> warning
+            if (
+                src_icons > 0
+                and extracted_icons < src_icons
+                and figure_image_placements < (src_rasters + src_icons)
+            ):
+                issues.append(
+                    RenderingIssue(
+                        severity="warning",
+                        code="dropped_source_icons",
+                        message=(
+                            f"Source PDF has {src_icons} small UI icon(s) (12–24pt) not preserved "
+                            f"(extracted_icons={extracted_icons})."
+                        ),
+                        details={
+                            "source_small_icons": src_icons,
+                            "extracted_icons": extracted_icons,
+                        },
+                    )
+                )
+
+            # 3. Missing vector diagram regions -> warning
+            if src_vec_pages and extracted_vector_crops < len(src_vec_pages):
+                issues.append(
+                    RenderingIssue(
+                        severity="warning",
+                        code="missing_source_vector_diagrams",
+                        message=(
+                            f"Source PDF has vector diagram/mockup region(s) on page(s) {src_vec_pages}, "
+                            f"but only {extracted_vector_crops} vector crop(s) were extracted."
+                        ),
+                        details={
+                            "vector_diagram_candidate_pages": src_vec_pages,
+                            "extracted_vector_crops": extracted_vector_crops,
+                        },
+                    )
+                )
+
+            # 4. Image-text separation check
+            same_slide_image_text_pages = sorted(slide_img_pages & slide_text_pages)
+            separated_pairs: list[dict[str, Any]] = []
+            if same_slide_image_text_pages and len(output_page_metrics) >= 2:
+                for i_pg, m in enumerate(output_page_metrics):
+                    if m["image_count"] > 0 and m["body_nonspace_chars"] < 30:
+                        next_m = output_page_metrics[i_pg + 1] if i_pg + 1 < len(output_page_metrics) else None
+                        prev_m = output_page_metrics[i_pg - 1] if i_pg > 0 else None
+                        partner = next_m if (next_m and next_m["body_nonspace_chars"] >= 40) else (
+                            prev_m if (prev_m and prev_m["body_nonspace_chars"] >= 40) else None
+                        )
+                        if partner is not None:
+                            separated_pairs.append(
+                                {
+                                    "image_output_page": m["page"],
+                                    "text_output_page": partner["page"],
+                                    "image_page_body_chars": m["body_nonspace_chars"],
+                                }
+                            )
+            if separated_pairs:
+                issues.append(
+                    RenderingIssue(
+                        severity="warning",
+                        code="image_text_page_separation",
+                        page=separated_pairs[0]["image_output_page"],
+                        message=(
+                            f"Source slide(s) {same_slide_image_text_pages} pair image and text, "
+                            f"but output isolated image on page {separated_pairs[0]['image_output_page']} "
+                            f"with text pushed to page {separated_pairs[0]['text_output_page']}."
+                        ),
+                        details={
+                            "source_paired_pages": same_slide_image_text_pages,
+                            "separated_pairs": separated_pairs,
+                        },
+                    )
+                )
+
+            # 5. Landscape slide deck rendered in portrait -> info
+            out_landscape_pages = sum(1 for m in output_page_metrics if m["is_landscape"])
+            out_ls_ratio = out_landscape_pages / max(1, len(output_page_metrics))
+            orientation_mismatch = bool(src_is_slide_deck and out_ls_ratio < 0.50)
+            if orientation_mismatch:
+                issues.append(
+                    RenderingIssue(
+                        severity="info",
+                        code="slide_orientation_mismatch",
+                        message=(
+                            f"Source PDF is a landscape slide deck ({inv.get('landscape_pages')}/{inv.get('page_count')} "
+                            f"landscape, {inv.get('dominant_aspect_ratio')}), while output PDF is portrait "
+                            f"({out_landscape_pages}/{len(output_page_metrics)} landscape)."
+                        ),
+                        details={
+                            "source_dominant_size_pt": inv.get("dominant_size_pt"),
+                            "source_dominant_aspect_ratio": inv.get("dominant_aspect_ratio"),
+                            "output_landscape_pages": out_landscape_pages,
+                            "output_page_count": len(output_page_metrics),
+                        },
+                    )
+                )
+
+            source_visual_parity = {
+                "checked": True,
+                "source_is_slide_deck": src_is_slide_deck,
+                "source_substantive_rasters": src_rasters,
+                "source_small_icons": src_icons,
+                "source_vector_diagram_pages": src_vec_pages,
+                "extracted_raster_images": extracted_raster_images,
+                "extracted_vector_crops": extracted_vector_crops,
+                "extracted_icons": extracted_icons,
+                "output_figure_image_placements": figure_image_placements,
+                "image_text_separated_pairs": separated_pairs,
+                "orientation_mismatch": orientation_mismatch,
+            }
+        except Exception:
+            source_visual_parity = {"checked": False}
+
     errors = [i.to_dict() for i in issues if i.severity == "error"]
     warnings = [i.to_dict() for i in issues if i.severity == "warning"]
+    infos = [i.to_dict() for i in issues if i.severity == "info"]
 
     if errors:
         status = "failed"
@@ -1119,6 +1341,8 @@ def check_rendering(
         qa_page_images=qa_page_images,
         errors=errors,
         warnings=warnings,
+        infos=infos,
+        source_visual_parity=source_visual_parity,
     )
 
 

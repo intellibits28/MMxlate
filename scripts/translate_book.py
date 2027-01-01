@@ -159,6 +159,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Explicit cache action when an existing progress DB is present (`continue` on exact match only, `archive-and-fresh`, or `reset`).",
     )
     parser.add_argument(
+        "--layout-mode",
+        choices=("preserve-slide", "a4-reflow", "images-separate"),
+        default=None,
+        help="Slide/landscape layout mode (`preserve-slide`, `a4-reflow`, `images-separate`). Required interactively when a slide deck is detected.",
+    )
+    parser.add_argument(
         "--adapter",
         choices=("agy", "claude", "codex", "gemini", "cli", "openai", "batch-export", "batch-import"),
         default="agy",
@@ -462,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
             pages=args.pages,
             collision=args.collision,
             cache_action=args.cache_action,
+            layout_mode=args.layout_mode,
             glossary_path=args.glossary,
             override_glossary_path=args.override_glossary,
             workspace_dir=workspace,
@@ -493,6 +500,7 @@ def main(argv: list[str] | None = None) -> int:
         pages=args.pages,
         collision=args.collision,
         cache_action=args.cache_action,
+        layout_mode=args.layout_mode,
         glossary_path=args.glossary,
         override_glossary_path=args.override_glossary,
         workspace_dir=workspace,
@@ -608,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     effective_ocr_mode: str = str(slots["pdf_mode"].get("parser_ocr_mode") or "auto")
     effective_collision: str = str(slots["collision"].get("value") or "resume")
     effective_cache_action: str | None = slots["collision"].get("cache_action")
+    effective_layout_mode: str | None = (slots.get("layout_mode") or {}).get("value")
     matched_chapter_ids: list[str] = list(slots["scope"].get("chapter_ids") or [])
     scope_effective_mode = str(slots["scope"].get("effective_mode") or "")
     mode = "chapter" if scope_effective_mode == "chapter" else "full-book"
@@ -771,6 +780,7 @@ def main(argv: list[str] | None = None) -> int:
                 tone_profile=intake_plan.get("resolved_tone"),
                 block_map_hash=extracted_block_map_hash,
                 extractor_version=extracted_extractor_version,
+                layout_mode=effective_layout_mode,
             )
             existing_db_state = inspect_existing_db_state(
                 db_path,
@@ -965,6 +975,7 @@ def main(argv: list[str] | None = None) -> int:
         tone_profile=t_dict.get("tone_profile") or intake_plan.get("resolved_tone"),
         block_map_hash=extracted_block_map_hash or None,
         extractor_version=extracted_extractor_version or None,
+        layout_mode=effective_layout_mode,
     )
 
     # For batch-export, stop after exporting prompts (no output rebuild yet)
