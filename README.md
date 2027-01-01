@@ -12,7 +12,7 @@
 ## What MMxlate Can Do
 
 - **Multi-Format Document Ingestion:**
-  - **Digital PDFs (Single & Two-Column):** Band-aware two-column reading order (zero column interleaving), rotated stamp filtering, clip-aware vector diagram extraction, and single-source Typst TOC (`မာတိကာ`) deduplication.
+  - **Digital PDFs (Single, Two-Column & Landscape Slides):** Band-aware multi-column reading order, landscape slide-deck detection (`--layout-mode preserve-slide|a4-reflow|images-separate` ask-back gate), hero scrim compositing, diagram-vs-text-card classification, inline `12–24pt` UI icons, and single-source Typst TOC (`မာတိကာ`) deduplication.
   - **Scanned & Mixed PDFs:** Streaming per-page classification (`digital`, `scanned`, `mixed`, `blank`) with local Tesseract OCR (`300 DPI`), automatic OCR guardrail (never runs Tesseract on clean digital/math pages), faded-text recovery hints, and honest `manual_review_required` flags.
   - **EPUB 2/3:** Spine-ordered extraction, NCX/NAV TOC mapping, merged tables, SVG/raster figures, and Presentation MathML → native Typst math.
   - **DOCX:** True `w:body` reading order, `Heading 1–6`, `w:gridSpan`/`w:vMerge` tables, embedded images, footnotes, and pure-Python OOXML Math (`m:oMathPara`/`m:oMath`) → native Typst math.
@@ -27,7 +27,7 @@
 - **Resumable SQLite Progress & Selective Cache Invalidation:**
   - Atomic chunk commits in SQLite (`workspace/progress/<doc_id>.db`), `--retry-failed` recovery, verified chapter reuse (`0` wasted API/agent calls), and SHA-256 invalidation when `STYLE.md`, glossary terms, tone settings, or source files change.
 - **Dual Output Formats & 4-Module QA Gate:**
-  - Exports publication-grade PDFs via **Typst** (`scripts/rebuild_pdf.py`) and reflowable EPUBs (`scripts/rebuild_epub.py`) with FUSE-safe atomic writes.
+  - Exports publication-grade PDFs via **Typst** (`scripts/rebuild_pdf.py`, supporting portrait A4 and landscape slide decks via `--layout-mode`) and reflowable EPUBs (`scripts/rebuild_epub.py`) with FUSE-safe atomic writes.
   - Verifies every build via `scripts/validate_output.py` (`completeness`, `terminology`, `structure`, `rendering`), `qpdf --check`, and rasterized page PNG inspection.
 - **Works With Any CLI Agent or LLM Backend:**
   - Built-in adapters for **Claude Code (`claude`)**, **OpenAI Codex CLI (`codex`)**, **Gemini CLI (`gemini`)**, **Antigravity (`agy`)**, **any custom CLI (`--adapter cli --cli-cmd ...`)**, **OpenAI-compatible HTTP APIs** (OpenAI, OpenRouter, Ollama, vLLM, LM Studio), and **in-agent Batch Handoff (`batch-export` / `batch-import`)**.
